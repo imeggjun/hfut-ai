@@ -1,6 +1,6 @@
 # HFUT AI
 
-<img src="./assets/hfut-logo.png" width="88" alt="合肥工业大学校徽">
+<img src="https://raw.githubusercontent.com/yb0554/hfut-ai/main/assets/hfut-logo.png" width="88" alt="合肥工业大学校徽">
 
 把合肥工业大学 AI4S 科研一体化平台的模型接到 Magpie 里。第一次使用时，它会打开一个专用的 Chrome 窗口，你在里面正常登录学校账号；登录完成后，在 Magpie 里选模型就能对话，不用每次再翻信息门户。
 
