@@ -1,0 +1,457 @@
+import http from 'node:http';
+import { joinTargetUrl } from './wengine.mjs';
+
+const HOP_BY_HOP = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'proxy-connection',
+]);
+
+// 这些请求头不能透传给上游：Cookie 由浏览器自动携带，Host/Origin 由浏览器按真实网关重写。
+const DROP_REQUEST_HEADERS = new Set([
+  ...HOP_BY_HOP,
+  'host',
+  'cookie',
+  'origin',
+  'referer',
+  'content-length',
+]);
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+function corsOrigin(value) {
+  if (!value) return null;
+  try {
+    const parsed = new URL(value);
+    return LOOPBACK_HOSTS.has(parsed.hostname) ? parsed.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function waitForDrainOrClose(res) {
+  return new Promise((resolve) => {
+    const done = () => {
+      res.off('drain', done);
+      res.off('close', done);
+      resolve();
+    };
+    res.once('drain', done);
+    res.once('close', done);
+  });
+}
+
+function helperHtml() {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HFUT AI 登录</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; font: 16px/1.65 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; background: #f5f6f8; color: #1d2129; }
+  main { width: min(560px, calc(100vw - 32px)); box-sizing: border-box; padding: 32px; border-radius: 16px; background: #fff; box-shadow: 0 12px 40px rgba(0,0,0,.08); }
+  h1 { margin: 0 0 12px; font-size: 22px; }
+  p { margin: 0 0 12px; color: #4e5969; }
+  button { appearance: none; border: 0; border-radius: 10px; padding: 10px 18px; font: inherit; font-weight: 600; color: #fff; background: #0f6fff; cursor: pointer; }
+  button:hover { background: #0b5ed7; }
+  .status { margin-top: 18px; padding: 12px 14px; border-radius: 10px; background: #f2f3f5; font-size: 14px; }
+  .ok { background: #e8ffea; color: #0a7a2f; }
+  .hint { font-size: 13px; color: #86909c; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #0f1115; color: #e8eaed; }
+    main { background: #171a21; box-shadow: none; }
+    p { color: #a9b0bd; }
+    .status { background: #232733; }
+    .ok { background: #11351f; color: #7ee2a0; }
+    .hint { color: #7c8494; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>HFUT AI 登录</h1>
+  <p>HFUT AI 已经打开了专用的 Chrome 登录窗口，请在<b>那个窗口</b>里使用学校统一身份认证正常登录。</p>
+  <p class="hint">本工具不会读取密码、不会自动填表，也不会读取你日常 Chrome 的 Cookie；登录态只保存在工具自己的 Chrome profile 中。</p>
+  <p class="hint">登录后，请在 AI4S 平台「API 密钥」页创建密钥，再回到 Magpie 的 HFUT AI 插件里选择「② 填写 AI4S API Key」。</p>
+  <p><button id="open">切回登录窗口</button></p>
+  <div id="status" class="status">正在检查登录状态…</div>
+</main>
+<script>
+const statusEl = document.getElementById('status');
+document.getElementById('open').addEventListener('click', async () => {
+  try { await fetch('/__hfut/open-login', { method: 'POST' }); } catch {}
+});
+async function poll() {
+  try {
+    const res = await fetch('/__hfut/status', { cache: 'no-store' });
+    const data = await res.json();
+    if (data.loggedIn) {
+      statusEl.textContent = '✓ 已登录 HFUT AI，可以关闭此页并回到应用继续使用。';
+      statusEl.classList.add('ok');
+    } else {
+      statusEl.textContent = '等待在专用 Chrome 窗口中完成登录…';
+      statusEl.classList.remove('ok');
+    }
+  } catch {
+    statusEl.textContent = '本地代理似乎已停止。请重新运行 hfut-ai start。';
+  }
+}
+poll();
+setInterval(poll, 1500);
+</script>
+</body>
+</html>`;
+}
+
+export function createLocalProxy({
+  session,
+  target,
+  port,
+  gateway = session.gateway,
+  version = '0.1.0',
+  log = console.log,
+  logRequests = (process.env.HFUT_AI_LOG ?? process.env.HFUT_WEBVPN_LOG) !== '0',
+} = {}) {
+  const startedAt = Date.now();
+  const reservedPaths = new Set(['/__hfut/status', '/__hfut/open-login', '/login']);
+
+  function triggerLogin() {
+    if (session.loginTask) return;
+    session
+      .startLoginWatcher({ quiet: false, timeoutMs: 10 * 60 * 1000 })
+      .catch((error) => log(`登录流程中断：${error.message}`));
+  }
+
+  function sendJson(res, status, body, extraHeaders = {}) {
+    if (res.headersSent) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    const payload = Buffer.from(JSON.stringify(body) + '\n', 'utf8');
+    res.writeHead(status, {
+      ...extraHeaders,
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': String(payload.length),
+      'cache-control': 'no-store',
+    });
+    res.end(payload);
+  }
+
+  function errorBody(message, type, code = type) {
+    return { error: { message, type, code, param: null } };
+  }
+
+  function authRequired(res, corsHeaders, message) {
+    sendJson(
+      res,
+      401,
+      errorBody(
+        message || '登录已过期或尚未登录。已在浏览器窗口打开学校登录页，请完成登录后重试。',
+        'webvpn_auth_required'
+      ),
+      corsHeaders
+    );
+  }
+
+  function hostAllowed(req) {
+    const host = String(req.headers.host || '').toLowerCase();
+    if (!host) return false;
+    return (
+      host === '127.0.0.1' ||
+      host === 'localhost' ||
+      host === `127.0.0.1:${port}` ||
+      host === `localhost:${port}`
+    );
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const started = Date.now();
+    let pathname = '/';
+    try {
+      if (!req.url || !req.url.startsWith('/') || req.url.startsWith('//')) {
+        throw new Error('bad request target');
+      }
+      pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+    } catch {
+      return sendJson(res, 400, errorBody('无效的本地请求路径', 'webvpn_bad_request'));
+    }
+
+    if (!hostAllowed(req)) {
+      return sendJson(res, 403, errorBody('只接受发往 127.0.0.1 的本地请求', 'webvpn_forbidden_host'));
+    }
+
+    const originHeader = req.headers.origin;
+    const allowedOrigin = corsOrigin(originHeader);
+    if (originHeader && !allowedOrigin) {
+      return sendJson(res, 403, errorBody('不接受来自非本机网页的跨域请求', 'webvpn_forbidden_origin'));
+    }
+    const corsHeaders = allowedOrigin
+      ? {
+          'access-control-allow-origin': allowedOrigin,
+          vary: 'Origin',
+        }
+      : {};
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        ...corsHeaders,
+        'access-control-allow-methods': 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS',
+        'access-control-allow-headers': req.headers['access-control-request-headers'] || '*',
+        'access-control-max-age': '600',
+      });
+      res.end();
+      return;
+    }
+
+    if (pathname === '/__hfut/status') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return sendJson(res, 405, errorBody('仅支持 GET', 'webvpn_method_not_allowed'), corsHeaders);
+      }
+      return sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          loggedIn: Boolean(session.authState.ok),
+          loginWindow: Boolean(session.loginFlowActive),
+          target,
+          port,
+          version,
+          uptimeMs: Date.now() - startedAt,
+        },
+        corsHeaders
+      );
+    }
+
+    if (pathname === '/__hfut/open-login') {
+      if (req.method !== 'POST') {
+        return sendJson(res, 405, errorBody('仅支持 POST', 'webvpn_method_not_allowed'), corsHeaders);
+      }
+      if (session.loginTask) {
+        session
+          .getUiPage({ create: true })
+          .then((page) => page?.bringToFront())
+          .catch(() => {});
+      } else {
+        triggerLogin();
+      }
+      return sendJson(res, 200, { ok: true }, corsHeaders);
+    }
+
+    if (pathname === '/login') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return sendJson(res, 405, errorBody('仅支持 GET', 'webvpn_method_not_allowed'), corsHeaders);
+      }
+      const html = Buffer.from(helperHtml(), 'utf8');
+      res.writeHead(200, {
+        ...corsHeaders,
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': String(html.length),
+        'cache-control': 'no-store',
+        'content-security-policy':
+          "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+      });
+      res.end(html);
+      return;
+    }
+
+    // 会话尚未登录：直接返回清楚的 401，并确保登录窗口被打开/切到前台。
+    if (!session.authState.ok) {
+      triggerLogin();
+      authRequired(res, corsHeaders);
+      if (logRequests) {
+        log(
+          `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> 401 (等待登录)`
+        );
+      }
+      return;
+    }
+
+    let targetUrl;
+    let upstreamUrl;
+    try {
+      targetUrl = joinTargetUrl(target, req.url);
+      upstreamUrl = session.toWebvpnUrl(targetUrl);
+    } catch (error) {
+      if (error?.code === 'wengine_keys_missing') {
+        session.markAuthRequired();
+        triggerLogin();
+        return authRequired(res, corsHeaders);
+      }
+      return sendJson(res, 400, errorBody(error.message, 'webvpn_bad_request'), corsHeaders);
+    }
+
+    const controller = new AbortController();
+    res.once('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    let body = null;
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      try {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        body = chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0);
+      } catch (error) {
+        if (!res.destroyed) {
+          sendJson(res, 400, errorBody('读取请求体失败：' + error.message, 'webvpn_bad_body'), corsHeaders);
+        }
+        return;
+      }
+    }
+
+    const headers = {};
+    for (const [key, value] of Object.entries(req.headers)) {
+      const lower = key.toLowerCase();
+      if (DROP_REQUEST_HEADERS.has(lower) || value === undefined) continue;
+      headers[lower] = Array.isArray(value) ? value.join(', ') : value;
+    }
+
+    let headSent = false;
+    let streamError = null;
+
+    const onHead = async (payload) => {
+      if (res.destroyed) return;
+      const outgoing = { ...corsHeaders };
+      for (const [key, value] of Object.entries(payload.headers || {})) {
+        const lower = key.toLowerCase();
+        if (HOP_BY_HOP.has(lower)) continue;
+        outgoing[lower] = value;
+      }
+      res.writeHead(Number(payload.status) || 502, outgoing);
+      headSent = true;
+      res.flushHeaders?.();
+    };
+
+    const onChunk = async (buffer) => {
+      if (res.destroyed || res.writableEnded) return;
+      if (!res.write(buffer)) await waitForDrainOrClose(res);
+    };
+
+    let result;
+    try {
+      result = await session.streamFetch({
+        url: upstreamUrl,
+        method: req.method,
+        headers,
+        body,
+        onHead,
+        onChunk,
+        signal: controller.signal,
+      });
+    } catch (error) {
+      streamError = error;
+      result = { kind: 'network-error', message: String(error.message || error) };
+    }
+
+    const elapsed = Date.now() - started;
+    const logLine = (status, note = '') => {
+      if (!logRequests) return;
+      log(
+        `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> ${status}${
+          note ? ` (${note})` : ''
+        } (${elapsed} ms)`
+      );
+    };
+
+    if (result.kind === 'aborted') {
+      if (!res.destroyed && !res.writableEnded) res.destroy();
+      return;
+    }
+
+    if (result.kind === 'login') {
+      session.markAuthRequired();
+      triggerLogin();
+      if (!headSent) authRequired(res, corsHeaders);
+      else if (!res.writableEnded) res.end();
+      logLine(401, '登录失效，已弹出登录窗口');
+      return;
+    }
+
+    if (result.kind === 'failed') {
+      const message =
+        '学校网关返回失败（/wengine-vpn/failed）：目标服务可能暂时不可达，或会话需要刷新。请先在工具浏览器窗口中确认目标页面能打开，然后重试。';
+      if (!headSent) sendJson(res, 502, errorBody(message, 'webvpn_upstream_failed'), corsHeaders);
+      else if (!res.writableEnded) res.end();
+      logLine(502, 'wengine failed');
+      return;
+    }
+
+    if (result.kind === 'network-error') {
+      const message = `通过浏览器会话请求失败：${result.message || streamError?.message || '未知错误'}`;
+      if (!headSent) {
+        sendJson(
+          res,
+          502,
+          errorBody(message + '。如果登录窗口已关闭，请重新运行 hfut-ai start。', 'webvpn_proxy_error'),
+          corsHeaders
+        );
+      } else if (!res.destroyed && !res.writableEnded) {
+        res.end();
+      }
+      logLine(502, result.message || 'network error');
+      return;
+    }
+
+    if (result.kind === 'ok') {
+      session.noteAuthSuccess();
+      if (!headSent) {
+        sendJson(res, 502, errorBody('上游响应没有产生响应头', 'webvpn_proxy_error'), corsHeaders);
+        logLine(502, 'missing head');
+        return;
+      }
+      if (!res.writableEnded) res.end();
+      logLine(result.status);
+      return;
+    }
+
+    if (!headSent) sendJson(res, 502, errorBody('未知的代理结果', 'webvpn_proxy_error'), corsHeaders);
+    else if (!res.writableEnded) res.end();
+    logLine(502, 'unknown result');
+  });
+
+  server.on('connect', (_req, socket) => {
+    socket.end(
+      'HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n' +
+        '本地代理只提供固定目标的反向代理，不支持 HTTP CONNECT 隧道。请直接访问 http://127.0.0.1 上的路径。\n'
+    );
+  });
+
+  async function listen() {
+    await new Promise((resolve, reject) => {
+      const onError = (error) => {
+        server.off('listening', onListening);
+        if (error.code === 'EADDRINUSE') {
+          reject(new Error(`本地端口 ${port} 已被占用。请关闭占用该端口的程序，或用 --port 换一个端口。`));
+        } else {
+          reject(error);
+        }
+      };
+      const onListening = () => {
+        server.off('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(port, '127.0.0.1');
+    });
+    return server.address().port;
+  }
+
+  async function close() {
+    await new Promise((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
+  }
+
+  return { server, listen, close, port, reservedPaths };
+}

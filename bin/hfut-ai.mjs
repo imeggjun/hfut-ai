@@ -1,0 +1,268 @@
+#!/usr/bin/env node
+// HFUT AI：合肥工业大学 AI4S 平台本地助手（网瑞达 Wengine 网关）
+// 正常浏览器登录窗口 + 仅监听 127.0.0.1 的本地反向代理。
+import fs from 'node:fs';
+import { WebVpnSession, defaultDataDir } from '../src/session.mjs';
+import { createLocalProxy } from '../src/proxy.mjs';
+import {
+  DEFAULT_PORT,
+  DEFAULT_TARGET,
+  gatewayBase,
+  normalizeInputUrl,
+} from '../src/wengine.mjs';
+
+const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+
+function fail(message, code = 1) {
+  const error = new Error(message);
+  error.exitCode = code;
+  throw error;
+}
+
+function parsePort(value, fallback = DEFAULT_PORT) {
+  const raw = value === undefined || value === null || value === '' ? fallback : Number(value);
+  if (!Number.isInteger(raw) || raw < 1 || raw > 65535) fail('端口无效：需要 1-65535 之间的整数');
+  return raw;
+}
+
+function readOption(args, index, name) {
+  const arg = args[index];
+  if (arg === name) {
+    if (index + 1 >= args.length) fail(`${name} 需要一个值`);
+    return { value: args[index + 1], next: index + 1 };
+  }
+  if (arg.startsWith(`${name}=`)) return { value: arg.slice(name.length + 1), next: index };
+  return null;
+}
+
+function printHelp() {
+  console.log(`hfut-ai v${VERSION} — HFUT AI 本地助手
+
+在专用 Chrome 窗口里正常登录一次学校统一认证，然后通过仅监听 127.0.0.1 的本地代理使用 AI4S 平台模型。
+不读取你日常 Chrome 的 Cookie 数据库，不使用 macOS Keychain，不自动填表，不保存密码。
+
+用法:
+  hfut-ai start [--target <URL>] [--port <端口>] [--no-window]
+      启动（或复用）工具专用 Chrome，需要时弹出真实登录窗口，并开启本地反向代理。
+      --target      内网目标，默认 ${DEFAULT_TARGET}
+      --port        本地端口，默认 ${DEFAULT_PORT}
+      --no-window   无窗口模式（仅用于自动化测试；正常登录请勿使用）
+      本地 Base URL 填：http://127.0.0.1:<端口>/v1
+      示例：hfut-ai start --target http://172.31.243.207 --port 8787
+
+  hfut-ai open <内网URL>
+      在工具浏览器窗口中打开经网关转换后的页面（需要时先弹出登录窗口）。
+      示例：hfut-ai open http://172.31.243.207
+
+  hfut-ai status
+      检查工具浏览器里的登录是否有效。
+
+  hfut-ai logout
+      清除工具专用 Chrome profile 里的登录状态（不影响日常 Chrome）。
+
+  hfut-ai stop
+      关闭工具专用 Chrome 浏览器（保留 profile 目录）。
+
+环境变量:
+  HFUT_AI_DATA_DIR     工具数据目录（默认 ~/.local/share/hfut-ai）
+  HFUT_AI_CHROME_PATH  指定 Chrome 可执行文件路径
+  HFUT_AI_LOG=0        关闭代理请求日志
+  HFUT_AI_GATEWAY      覆盖学校网关地址（测试/自部署用）
+
+会话过期时：本地代理返回 401（type: webvpn_auth_required），同时自动切回/打开登录窗口；
+在窗口中重新登录后，下一次请求即可继续使用。`);
+}
+
+async function cmdStart(args) {
+  let port = parsePort(process.env.HFUT_AI_PORT || process.env.HFUT_WEBVPN_PORT, DEFAULT_PORT);
+  let target = process.env.HFUT_AI_TARGET || process.env.HFUT_WEBVPN_TARGET || DEFAULT_TARGET;
+  let headless = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--help' || arg === '-h') {
+      printHelp();
+      return { shouldExit: true, code: 0 };
+    }
+    const portOpt = readOption(args, i, '--port') || readOption(args, i, '-p');
+    if (portOpt) {
+      port = parsePort(portOpt.value);
+      i = portOpt.next;
+      continue;
+    }
+    const targetOpt = readOption(args, i, '--target');
+    if (targetOpt) {
+      target = targetOpt.value;
+      i = targetOpt.next;
+      continue;
+    }
+    if (arg === '--no-window' || arg === '--headless') {
+      headless = true;
+      continue;
+    }
+    if (arg === '--host' || arg.startsWith('--host=')) {
+      fail('为了安全，代理只允许监听 127.0.0.1，不支持 --host。');
+    }
+    fail('未知的 start 参数：' + arg);
+  }
+
+  const normalizedTarget = normalizeInputUrl(target).href;
+  const session = new WebVpnSession({
+    dataDir: defaultDataDir(),
+    headless,
+    gateway: gatewayBase(),
+    target: normalizedTarget,
+  });
+
+  await session.ensureBrowser();
+
+  const proxy = createLocalProxy({
+    session,
+    target: normalizedTarget,
+    port,
+    gateway: session.gateway,
+    version: VERSION,
+  });
+  const actualPort = await proxy.listen();
+
+  console.log(`hfut-ai v${VERSION}`);
+  console.log(`本地代理已监听：http://127.0.0.1:${actualPort}`);
+  console.log(`本地 Base URL：http://127.0.0.1:${actualPort}/v1`);
+  console.log(`代理目标：${normalizedTarget}`);
+  console.log(`工具浏览器 profile：${session.profileDir}`);
+
+  let state = null;
+  try {
+    state = await session.checkAuth();
+  } catch {
+    state = { ok: false };
+  }
+
+  if (state.ok) {
+    console.log('已登录。');
+    await session.showPlatform();
+    console.log('平台页面已在工具浏览器中打开。');
+  } else {
+    console.log('尚未登录，正在打开学校登录窗口，请在浏览器窗口中正常登录…');
+    session
+      .startLoginWatcher({ quiet: false, timeoutMs: 0 })
+      .catch((error) => console.error('登录流程出错：' + error.message));
+  }
+  console.log('按 Ctrl+C 停止本地代理（浏览器窗口保持打开以保留登录态；用 hfut-ai stop 关闭浏览器）。');
+
+  const shutdown = async () => {
+    try {
+      await proxy.close();
+    } catch {}
+    process.exit(0);
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+  return { shouldExit: false };
+}
+
+async function cmdOpen(args) {
+  let headless = false;
+  let input = null;
+  for (const arg of args) {
+    if (arg === '--no-window' || arg === '--headless') {
+      headless = true;
+    } else if (arg === '--help' || arg === '-h') {
+      printHelp();
+      return { shouldExit: true, code: 0 };
+    } else if (arg.startsWith('--')) {
+      fail('未知的 open 参数：' + arg);
+    } else if (!input) {
+      input = arg;
+    } else {
+      fail('open 只接受一个 URL');
+    }
+  }
+  if (!input) fail('用法：hfut-ai open <内网URL>');
+
+  const session = new WebVpnSession({
+    dataDir: defaultDataDir(),
+    headless,
+    gateway: gatewayBase(),
+  });
+  normalizeInputUrl(input);
+
+  await session.ensureBrowser();
+  let state = null;
+  try {
+    state = await session.checkAuth();
+  } catch {
+    state = { ok: false };
+  }
+  if (!state.ok) {
+    console.log('尚未登录，正在打开学校登录窗口，请在浏览器窗口中完成登录…');
+    await session.openLoginWindow();
+    await session.waitUntilLoggedIn({});
+    console.log('登录成功。');
+  }
+
+  const webvpnUrl = session.toWebvpnUrl(input);
+  const page = await session.getUiPage({ create: true });
+  await page.bringToFront().catch(() => {});
+  await page.goto(webvpnUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+  console.log(`已在工具浏览器中打开：${input}`);
+  return { shouldExit: true, code: 0 };
+}
+
+async function cmdStatus() {
+  const session = new WebVpnSession({ dataDir: defaultDataDir(), gateway: gatewayBase() });
+  const running = await session.isRunning();
+  if (!running) {
+    console.log('工具浏览器未运行。运行 hfut-ai start 打开登录窗口。');
+    return { shouldExit: true, code: 1 };
+  }
+  const state = await session.checkAuth();
+  if (state.ok) {
+    console.log('已登录。');
+    return { shouldExit: true, code: 0 };
+  }
+  console.log('尚未登录或会话已过期。运行 hfut-ai start 打开登录窗口。');
+  return { shouldExit: true, code: 1 };
+}
+
+async function cmdLogout() {
+  const session = new WebVpnSession({ dataDir: defaultDataDir(), gateway: gatewayBase() });
+  await session.logout();
+  console.log('已清除本工具 Chrome profile 中的登录状态（不影响日常使用的 Chrome）。');
+  return { shouldExit: true, code: 0 };
+}
+
+async function cmdStop() {
+  const session = new WebVpnSession({ dataDir: defaultDataDir(), gateway: gatewayBase() });
+  const closed = await session.closeBrowser();
+  if (closed) console.log('已关闭工具专用 Chrome 浏览器。');
+  else console.log('工具专用 Chrome 浏览器未运行。');
+  return { shouldExit: true, code: 0 };
+}
+
+async function main() {
+  const [command, ...rest] = process.argv.slice(2);
+  if (!command || command === 'help' || command === '--help' || command === '-h') {
+    printHelp();
+    return { shouldExit: true, code: 0 };
+  }
+  if (command === '--version' || command === '-v' || command === 'version') {
+    console.log(`hfut-ai v${VERSION}`);
+    return { shouldExit: true, code: 0 };
+  }
+  if (command === 'start' || command === 'serve') return cmdStart(rest);
+  if (command === 'open') return cmdOpen(rest);
+  if (command === 'status' || command === 'check') return cmdStatus();
+  if (command === 'logout') return cmdLogout();
+  if (command === 'stop') return cmdStop();
+  fail(`未知命令：${command}\n运行 hfut-ai --help 查看用法。`);
+}
+
+main()
+  .then((result) => {
+    if (result?.shouldExit) process.exit(result.code ?? 0);
+  })
+  .catch((error) => {
+    console.error(error?.message || String(error));
+    process.exit(error?.exitCode || 1);
+  });
