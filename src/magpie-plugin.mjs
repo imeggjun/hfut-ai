@@ -126,6 +126,17 @@ function createPlugin(options = {}, pluginInput = {}) {
     }
     if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return false;
     try {
+      const node = findNode(options);
+      const cli = findCli();
+      const env = { ...process.env, HFUT_AI_DATA_DIR: cfg.dataDir };
+      if (cfg.gateway) env.HFUT_AI_GATEWAY = cfg.gateway;
+      spawnSync(node, [cli, 'stop', '--port', String(cfg.port)], {
+        encoding: 'utf8',
+        env,
+        timeout: 15000,
+      });
+    } catch {}
+    try {
       process.kill(pid, 'SIGTERM');
     } catch {
       return false;
@@ -284,7 +295,7 @@ function createPlugin(options = {}, pluginInput = {}) {
     if (response.status === 401) {
       const info = await responseErrorInfo(response);
       if (info.type === 'webvpn_auth_required') {
-        const error = new Error('学校统一认证已过期，已在专用 Chrome 窗口打开登录页。完成登录后重试即可。');
+        const error = new Error('学校统一认证已过期，已打开登录窗口；登录完成后窗口会自动关闭，重试即可。');
         error.signIn = 'expired';
         throw error;
       }
@@ -299,7 +310,7 @@ function createPlugin(options = {}, pluginInput = {}) {
     if (response.status === 401) {
       const info = await responseErrorInfo(response);
       if (info.type === 'webvpn_auth_required') {
-        const error = new Error('学校统一认证已过期，已在专用 Chrome 窗口打开登录页。完成登录后重试即可。');
+        const error = new Error('学校统一认证已过期，已打开登录窗口；登录完成后窗口会自动关闭，重试即可。');
         error.signIn = 'expired';
         throw error;
       }
@@ -374,7 +385,7 @@ function createPlugin(options = {}, pluginInput = {}) {
             return {
               url: `${cfg.base}/login`,
               instructions:
-                '请在弹出的专用 Chrome 窗口中使用学校统一身份认证登录 AI4S 平台。登录后如需调用模型，请在平台「API 密钥」页创建密钥，再回到 Magpie 的 HFUT AI 插件选择「② 填写 AI4S API Key」；已保存密钥时重新登录会保留原密钥。',
+                '请在弹出的专用 Chrome 窗口中使用学校统一身份认证登录 AI4S 平台；登录完成后登录窗口会自动关闭，后台无窗口运行。如需创建 API Key，请在插件卡片点「打开 AI4S 平台」临时打开平台页面，再到「API 密钥」页创建，然后回到 Magpie 选择「② 填写 AI4S API Key」。已保存密钥时重新登录会保留原密钥。',
               method: 'auto',
               opened: true,
               async callback(_code, { signal } = {}) {
@@ -550,7 +561,7 @@ function createPlugin(options = {}, pluginInput = {}) {
               const info = await responseErrorInfo(response);
               if (info.type === 'webvpn_auth_required') {
                 const error = new Error(
-                  '学校登录已过期，已在专用 Chrome 窗口打开登录页；完成登录后重试即可。若窗口未出现，请在插件里重新登录。'
+                  '学校登录已过期，已打开登录窗口；登录完成后窗口会自动关闭，重试即可。若窗口未出现，请在插件里重新登录。'
                 );
                 error.signIn = 'expired';
                 throw error;
@@ -591,7 +602,7 @@ function createPlugin(options = {}, pluginInput = {}) {
           const info = await responseErrorInfo(response);
           const message =
             info.type === 'webvpn_auth_required'
-              ? '学校登录已过期，已在专用 Chrome 窗口打开登录页；完成登录后重试即可。若窗口未出现，请在 Magpie 的 HFUT AI 插件中重新登录。'
+              ? '学校登录已过期，已打开登录窗口；登录完成后窗口会自动关闭，重试即可。若窗口未出现，请在 Magpie 的 HFUT AI 插件中重新登录。'
               : 'AI4S 平台未接受当前 API Key，请在 Magpie 中重新填写 AI4S API Key。';
           const error = new Error(message);
           error.signIn = 'expired';

@@ -82,7 +82,7 @@ function helperHtml() {
   <h1>HFUT AI 登录</h1>
   <p>HFUT AI 已经打开了专用的 Chrome 登录窗口，请在<b>那个窗口</b>里使用学校统一身份认证正常登录。</p>
   <p class="hint">本工具不会读取密码、不会自动填表，也不会读取你日常 Chrome 的 Cookie；登录态只保存在工具自己的 Chrome profile 中。</p>
-  <p class="hint">登录后，请在 AI4S 平台「API 密钥」页创建密钥，再回到 Magpie 的 HFUT AI 插件里选择「② 填写 AI4S API Key」。</p>
+  <p class="hint">登录完成后这个登录窗口会自动关闭，本地代理继续在后台无窗口运行。若需要创建 API Key，请在 Magpie 里点「打开 AI4S 平台」临时打开平台窗口。</p>
   <p><button id="open">切回登录窗口</button></p>
   <div id="status" class="status">正在检查登录状态…</div>
 </main>
@@ -118,7 +118,7 @@ export function createLocalProxy({
   target,
   port,
   gateway = session.gateway,
-  version = '0.2.0',
+  version = '0.2.1',
   log = console.log,
   logRequests = (process.env.HFUT_AI_LOG ?? process.env.HFUT_WEBVPN_LOG) !== '0',
 } = {}) {
@@ -130,10 +130,14 @@ export function createLocalProxy({
     '/login',
   ]);
 
-  function triggerLogin() {
-    if (session.loginTask) return;
+  function triggerLogin({ keepVisible = false, showPlatform = false } = {}) {
     session
-      .startLoginWatcher({ quiet: false, timeoutMs: 10 * 60 * 1000 })
+      .startLoginWatcher({
+        quiet: false,
+        timeoutMs: 10 * 60 * 1000,
+        keepVisible,
+        navigateToTarget: showPlatform,
+      })
       .catch((error) => log(`登录流程中断：${error.message}`));
   }
 
@@ -222,6 +226,8 @@ export function createLocalProxy({
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         return sendJson(res, 405, errorBody('仅支持 GET', 'webvpn_method_not_allowed'), corsHeaders);
       }
+      const browserRunning = Boolean(session.browser?.isConnected?.());
+      const browserMode = browserRunning ? (session.headless ? 'headless' : 'window') : 'stopped';
       return sendJson(
         res,
         200,
@@ -230,6 +236,9 @@ export function createLocalProxy({
           pid: process.pid,
           loggedIn: Boolean(session.authState.ok),
           loginWindow: Boolean(session.loginFlowActive),
+          switching: Boolean(session.switching),
+          browserMode,
+          windowVisible: browserMode === 'window',
           target,
           port,
           version,
@@ -249,7 +258,7 @@ export function createLocalProxy({
           .then((page) => page?.bringToFront())
           .catch(() => {});
       } else {
-        triggerLogin();
+        triggerLogin({ keepVisible: false, showPlatform: false });
       }
       return sendJson(res, 200, { ok: true }, corsHeaders);
     }
@@ -265,7 +274,7 @@ export function createLocalProxy({
         state = { ok: false };
       }
       if (!state.ok) {
-        triggerLogin();
+        triggerLogin({ keepVisible: true, showPlatform: true });
         return sendJson(res, 200, { ok: true, loginRequired: true }, corsHeaders);
       }
       session
@@ -310,11 +319,19 @@ export function createLocalProxy({
       upstreamUrl = session.toWebvpnUrl(targetUrl);
     } catch (error) {
       if (error?.code === 'wengine_keys_missing') {
-        session.markAuthRequired();
-        triggerLogin();
-        return authRequired(res, corsHeaders);
+        try {
+          await session.ensureBrowser();
+          const state = await session.checkAuth();
+          if (!state?.ok) throw error;
+          upstreamUrl = session.toWebvpnUrl(targetUrl);
+        } catch {
+          session.markAuthRequired();
+          triggerLogin();
+          return authRequired(res, corsHeaders);
+        }
+      } else {
+        return sendJson(res, 400, errorBody(error.message, 'webvpn_bad_request'), corsHeaders);
       }
-      return sendJson(res, 400, errorBody(error.message, 'webvpn_bad_request'), corsHeaders);
     }
 
     const controller = new AbortController();

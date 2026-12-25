@@ -151,7 +151,9 @@ export class WebVpnSession {
   } = {}) {
     this.dataDir = dataDir;
     this.profileDir = path.join(dataDir, 'chrome-profile');
-    this.headless = Boolean(headless);
+    this.modeFile = path.join(this.dataDir, 'browser-mode.json');
+    this.forceHeadless = Boolean(headless);
+    this.headless = this.forceHeadless;
     this.gateway = String(gateway).replace(/\/+$/, '');
     this.gatewayOrigin = new URL(this.gateway).origin;
     this.target = normalizeInputUrl(target).href;
@@ -164,11 +166,16 @@ export class WebVpnSession {
     this._bindingContext = null;
     this._bindingReady = null;
     this._engineCreating = null;
+    this._modeSwitch = null;
+    this._cdpPort = null;
     this._pageRequests = new Map();
     this._pageRequestSeq = 0;
 
     this.loginFlowActive = false;
     this.loginTask = null;
+    this.switching = false;
+    this._keepVisibleAfterLogin = false;
+    this._showPlatformAfterLogin = false;
     this.authState = { ok: false, username: null, checkedAt: 0 };
     this.gatewayKey = null;
     this.gatewayIv = null;
@@ -187,7 +194,27 @@ export class WebVpnSession {
     try {
       const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout });
       if (!browser.isConnected()) return false;
+      let actualHeadless = null;
+      try {
+        const cdp = await browser.newBrowserCDPSession();
+        const info = await cdp.send('Browser.getVersion');
+        await cdp.detach().catch(() => {});
+        if (typeof info?.userAgent === 'string') {
+          actualHeadless = /HeadlessChrome/i.test(info.userAgent);
+        }
+      } catch {}
       this._attachBrowser(browser);
+      this._cdpPort = port;
+      if (actualHeadless !== null) {
+        this.headless = actualHeadless;
+      } else {
+        try {
+          const mode = JSON.parse(fs.readFileSync(this.modeFile, 'utf8'));
+          if (mode && typeof mode.headless === 'boolean') this.headless = mode.headless;
+        } catch {
+          this.headless = true;
+        }
+      }
       return true;
     } catch {
       return false;
@@ -213,6 +240,7 @@ export class WebVpnSession {
       this._bindingContext = null;
       this._bindingReady = null;
       this._engineCreating = null;
+      this._cdpPort = null;
       this.loginFlowActive = false;
       this.gatewayKey = null;
       this.gatewayIv = null;
@@ -240,13 +268,61 @@ export class WebVpnSession {
     }
   }
 
-  async ensureBrowser() {
-    if (this.browser && this.browser.isConnected() && this.context) return;
-    if (await this.tryConnectExisting()) return;
-    await this._launchChrome();
+  async ensureBrowser({ visible = false } = {}) {
+    const wantVisible = Boolean(visible) && !this.forceHeadless;
+    if (this._modeSwitch) await this._modeSwitch.catch(() => {});
+    if (this.browser && this.browser.isConnected() && this.context) {
+      if (!wantVisible || !this.headless) return;
+      return this._switchBrowserMode({ visible: true });
+    }
+    if (await this.tryConnectExisting()) {
+      if (!wantVisible || !this.headless) return;
+      return this._switchBrowserMode({ visible: true });
+    }
+    await this._launchChrome({ visible: wantVisible });
   }
 
-  async _launchChrome() {
+  async _switchBrowserMode({ visible = false } = {}) {
+    const targetVisible = Boolean(visible) && !this.forceHeadless;
+    const targetHeadless = !targetVisible;
+    if (this._modeSwitch) await this._modeSwitch.catch(() => {});
+    if (this.browser?.isConnected() && this.context && this.headless === targetHeadless) return;
+    const task = (async () => {
+      const oldPort = this._cdpPort;
+      if (this.browser?.isConnected()) {
+        await this._closeBrowserRaw();
+        await this._waitForCdpClose(oldPort);
+        await sleep(150);
+      }
+      await this._launchChrome({ visible: targetVisible });
+    })();
+    this._modeSwitch = task;
+    try {
+      await task;
+    } finally {
+      if (this._modeSwitch === task) this._modeSwitch = null;
+    }
+  }
+
+  async _waitForCdpClose(port, timeoutMs = 6000) {
+    if (!port) return;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
+          signal: AbortSignal.timeout(300),
+        });
+        await response.arrayBuffer().catch(() => {});
+      } catch {
+        return;
+      }
+      await sleep(100);
+    }
+  }
+
+  async _launchChrome({ visible = false } = {}) {
+    const headless = this.forceHeadless || !visible;
+    this.headless = headless;
     fs.mkdirSync(this.profileDir, { recursive: true });
     const portFile = path.join(this.profileDir, 'DevToolsActivePort');
     try {
@@ -260,9 +336,14 @@ export class WebVpnSession {
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-background-mode',
+      '--restore-last-session',
+      '--hide-crash-restore-bubble',
       '--disable-features=Translate,MediaRouter,OptimizationHints',
       '--window-size=1280,900',
-      this.headless ? '--headless=new' : null,
+      headless ? '--headless=new' : null,
+      !headless && process.env.HFUT_AI_WINDOW_OFFSCREEN === '1'
+        ? '--window-position=-10000,-10000'
+        : null,
       'about:blank',
     ].filter(Boolean);
 
@@ -295,6 +376,10 @@ export class WebVpnSession {
 
     const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 20000 });
     this._attachBrowser(browser);
+    this._cdpPort = port;
+    try {
+      fs.writeFileSync(this.modeFile, JSON.stringify({ headless }), { mode: 0o600 });
+    } catch {}
   }
 
   async getUiPage({ create = true } = {}) {
@@ -401,7 +486,7 @@ export class WebVpnSession {
     } catch {}
   }
 
-  async checkAuth() {
+  async checkAuth({ markSuccess = true } = {}) {
     await this.ensureBrowser();
     const response = await this.context.request.get(`${this.gateway}/user/info`, {
       maxRedirects: 0,
@@ -422,7 +507,9 @@ export class WebVpnSession {
       } catch {}
     }
     const state = { ok, status: response.status(), username, checkedAt: Date.now() };
-    if (ok) this.noteAuthSuccess(username);
+    if (ok) {
+      if (markSuccess) this.noteAuthSuccess(username);
+    }
     else {
       this.authState = state;
       this.gatewayKey = null;
@@ -467,7 +554,7 @@ export class WebVpnSession {
   }
 
   async openLoginWindow() {
-    await this.ensureBrowser();
+    await this.ensureBrowser({ visible: true });
     const ui = await this.getUiPage({ create: true });
     const loginUrl = `${this.gateway}/login`;
     const current = ui.url();
@@ -495,6 +582,7 @@ export class WebVpnSession {
   }
 
   async showPlatform() {
+    await this.ensureBrowser({ visible: true });
     const ui = await this.getUiPage({ create: true });
     if (!this.gatewayKey || !this.gatewayIv) {
       const state = await this.checkAuth();
@@ -514,30 +602,23 @@ export class WebVpnSession {
     await this._prepareEngine();
   }
 
-  async waitUntilLoggedIn({ timeoutMs = 0, pollMs = 1500, quiet = false } = {}) {
+  async waitUntilLoggedIn({ timeoutMs = 0, pollMs = 1500, quiet = false, deferSuccess = false } = {}) {
     const startedAt = Date.now();
     let lastNotice = Date.now();
 
     while (true) {
       let state = null;
       try {
-        state = await this.checkAuth();
+        state = await this.checkAuth({ markSuccess: !deferSuccess });
       } catch {
         // 浏览器被关闭或断开：重新拉起并回到登录页。
         try {
-          await this.ensureBrowser();
-          const ui = await this.getUiPage({ create: true });
-          let blank = true;
-          try {
-            const parsed = new URL(ui.url());
-            blank = parsed.protocol !== 'http:' && parsed.protocol !== 'https:';
-          } catch {}
-          if (blank || !this.loginFlowActive) await this.openLoginWindow();
+          await this.openLoginWindow();
         } catch {}
       }
 
       if (state?.ok) {
-        this.loginFlowActive = false;
+        if (!deferSuccess) this.loginFlowActive = false;
         return state;
       }
 
@@ -562,13 +643,77 @@ export class WebVpnSession {
     }
   }
 
-  startLoginWatcher({ navigateToTarget = true, quiet = false, timeoutMs = 0 } = {}) {
+  async enterBackgroundMode() {
+    if (this.forceHeadless) {
+      const state = await this.checkAuth().catch(() => ({ ok: false }));
+      if (state.ok) return state;
+      throw new Error('登录状态检查失败，请重新登录。');
+    }
+
+    this.markAuthRequired();
+    let switchError = null;
+    this.switching = true;
+    try {
+      if (!this.headless || !this.browser?.isConnected() || !this.context) {
+        await this._switchBrowserMode({ visible: false });
+      }
+    } catch (error) {
+      switchError = error;
+    } finally {
+      this.switching = false;
+    }
+
+    if (!switchError) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        let state = null;
+        try {
+          state = await this.checkAuth();
+        } catch {
+          state = { ok: false };
+        }
+        if (state.ok) return state;
+        await sleep(400);
+      }
+    }
+
+    this.markAuthRequired();
+    this.switching = true;
+    try {
+      await this._switchBrowserMode({ visible: true }).catch(() => {});
+      await this.openLoginWindow().catch(() => {});
+    } finally {
+      this.switching = false;
+    }
+    const detail = switchError ? `（${String(switchError.message || switchError).split('\n')[0]}）` : '';
+    const error = new Error(
+      `登录态未能保留到后台无窗口模式${detail}，已重新打开登录窗口，请重新登录。`
+    );
+    error.code = 'background_session_lost';
+    throw error;
+  }
+
+  startLoginWatcher({
+    navigateToTarget = false,
+    quiet = false,
+    timeoutMs = 0,
+    keepVisible = false,
+  } = {}) {
+    if (keepVisible) this._keepVisibleAfterLogin = true;
+    if (navigateToTarget) this._showPlatformAfterLogin = true;
     if (this.loginTask) return this.loginTask;
     this.loginTask = (async () => {
       try {
         await this.openLoginWindow();
-        await this.waitUntilLoggedIn({ quiet, timeoutMs });
-        if (navigateToTarget) await this.showPlatform();
+        await this.waitUntilLoggedIn({ quiet, timeoutMs, deferSuccess: true });
+        if (this._keepVisibleAfterLogin) {
+          if (!this.authState.ok) {
+            const state = await this.checkAuth().catch(() => ({ ok: false }));
+            if (!state.ok) throw new Error('登录状态检查失败，请重新登录。');
+          }
+          if (this._showPlatformAfterLogin) await this.showPlatform();
+        } else {
+          await this.enterBackgroundMode();
+        }
         if (!quiet) this.log('登录成功');
         return this.authState;
       } catch (error) {
@@ -576,13 +721,14 @@ export class WebVpnSession {
         throw error;
       } finally {
         this.loginTask = null;
+        this._keepVisibleAfterLogin = false;
+        this._showPlatformAfterLogin = false;
       }
     })();
     return this.loginTask;
   }
 
   async streamFetch({ url, method = 'GET', headers = {}, body = null, onHead, onChunk, onEnd, signal } = {}) {
-    await this._ensureBinding();
     const page = await this.getEnginePage();
     const id = `${process.pid}-${++this._pageRequestSeq}-${Date.now()}`;
     const info = { onHead, onChunk, onEnd, authKind: null, error: null };
@@ -632,17 +778,39 @@ export class WebVpnSession {
 
   async closeBrowser() {
     if (!(await this.isRunning())) return false;
+    return this._closeBrowserRaw();
+  }
+
+  async _closeBrowserRaw() {
+    const browser = this.browser;
+    if (!browser || !browser.isConnected()) {
+      this.browser = null;
+      this.context = null;
+      this.uiPage = null;
+      this.enginePage = null;
+      this._cdpPort = null;
+      return false;
+    }
     try {
-      const cdp = await this.browser.newBrowserCDPSession();
+      const cdp = await browser.newBrowserCDPSession();
       await cdp.send('Browser.close');
     } catch {}
     try {
-      await this.browser.close();
+      await browser.close();
     } catch {}
-    this.browser = null;
-    this.context = null;
-    this.uiPage = null;
-    this.enginePage = null;
+    if (this.browser === browser) {
+      this.browser = null;
+      this.context = null;
+      this.uiPage = null;
+      this.enginePage = null;
+      this._bindingContext = null;
+      this._bindingReady = null;
+      this._engineCreating = null;
+      this._cdpPort = null;
+      this.gatewayKey = null;
+      this.gatewayIv = null;
+      this.loginFlowActive = false;
+    }
     return true;
   }
 
@@ -651,7 +819,6 @@ export class WebVpnSession {
     let launchedHere = false;
     if (!wasRunning) {
       // 只操作工具自己的 profile；用无窗口方式清除登录态。
-      this.headless = true;
       await this.ensureBrowser();
       launchedHere = true;
     }
@@ -659,11 +826,7 @@ export class WebVpnSession {
     this.markAuthRequired();
     this.loginFlowActive = false;
     if (launchedHere) {
-      try {
-        await this.browser.close();
-      } catch {}
-      this.browser = null;
-      this.context = null;
+      await this._closeBrowserRaw();
       return;
     }
     try {

@@ -220,7 +220,7 @@ function createMockGateway() {
 function startCli({ gatewayUrl, dataDir, proxyPort, label }) {
   const child = spawn(
     process.execPath,
-    [cliPath, 'start', '--target', TARGET, '--port', String(proxyPort), '--no-window'],
+    [cliPath, 'start', '--target', TARGET, '--port', String(proxyPort)],
     {
       cwd: root,
       env: {
@@ -255,6 +255,34 @@ async function stopCli(child) {
   await Promise.race([exited, sleep(5000)]);
 }
 
+async function connectFresh(portFile) {
+  let lastError = null;
+  for (let i = 0; i < 100; i += 1) {
+    try {
+      const raw = fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0];
+      if (!raw) throw new Error('empty DevTools port');
+      const candidate = await chromium.connectOverCDP(`http://127.0.0.1:${raw}`, { timeout: 1500 });
+      if (candidate.contexts().length) return { browser: candidate, port: raw };
+      await candidate.close().catch(() => {});
+    } catch (error) {
+      lastError = error;
+    }
+    await sleep(150);
+  }
+  throw lastError || new Error('无法连接工具专用 Chrome');
+}
+
+async function portAlive(port) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
+      signal: AbortSignal.timeout(500),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
 function rawGet(port, pathname, headers = {}) {
   return new Promise((resolve, reject) => {
     const req = http.get(
@@ -282,16 +310,17 @@ async function main() {
   const proxyBase = `http://127.0.0.1:${proxyPort}`;
   let cli = startCli({ gatewayUrl, dataDir, proxyPort, label: 'first' });
   let cli2 = null;
+  let cli3 = null;
   let browser = null;
   let connected = false;
 
   try {
-    console.log(`[1] 启动 CLI（无窗口模式），模拟网关 ${gatewayUrl}，代理端口 ${proxyPort}`);
+    console.log(`[1] 以正常可见登录窗口模式启动 CLI，模拟网关 ${gatewayUrl}，代理端口 ${proxyPort}`);
     const status0 = await waitFor(() => getStatus(proxyPort), { label: '本地代理就绪' });
     assert.equal(status0.loggedIn, false);
     assert.equal(status0.ok, true);
     assert.equal(Number.isInteger(status0.pid), true);
-    assert.equal(status0.version, '0.2.0');
+    assert.equal(status0.version, '0.2.1');
 
     const wrongOrigin = await fetch(`${proxyBase}/__hfut/status`, {
       headers: { origin: 'http://127.0.0.1:9999' },
@@ -305,20 +334,29 @@ async function main() {
     assert.equal(ownOrigin.headers.get('access-control-allow-origin'), proxyBase);
     console.log('[1b] 仅允许同源本机页面访问，其他 Origin 返回 403 ✓');
 
-    // 连接工具自己的 Chrome，模拟用户在窗口里操作。
+    // 未登录时只应弹出可见登录窗口，而不是在后台常驻可见窗口。
+    await waitFor(
+      async () => {
+        const status = await getStatus(proxyPort);
+        return status.browserMode === 'window' && status.loginWindow && status.windowVisible;
+      },
+      { timeout: 20000, label: '弹出可见登录窗口' }
+    );
     const portFile = path.join(dataDir, 'chrome-profile', 'DevToolsActivePort');
-    await waitFor(() => fs.existsSync(portFile), { label: 'Chrome DevToolsActivePort' });
-    const devPort = fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0];
-    browser = await chromium.connectOverCDP(`http://127.0.0.1:${devPort}`);
+    let devPort = null;
+    let fresh = await connectFresh(portFile);
+    browser = fresh.browser;
     connected = true;
-    const context = browser.contexts()[0];
+    devPort = fresh.port;
+    const visiblePort = fresh.port;
+    let context = browser.contexts()[0];
 
     const uiPage = await waitFor(
       () => context.pages().find((page) => page.url().endsWith('/login')),
-      { label: '登录页窗口' }
+      { timeout: 15000, label: '登录页窗口' }
     );
     assert.equal(mock.stats.loginHits >= 1, true);
-    console.log('[2] 新 profile 已弹出模拟登录页 ✓');
+    console.log('[2] 新 profile 已弹出真实可见的模拟登录窗口 ✓');
 
     const beforeLogin = await fetch(`${proxyBase}/v1/models`);
     assert.equal(beforeLogin.status, 401);
@@ -329,13 +367,29 @@ async function main() {
     // 模拟用户正常填表登录（仅针对本地模拟网关的测试账号）。
     await uiPage.fill('input[name="username"]', MOCK_USER);
     await uiPage.fill('input[name="password"]', MOCK_PASS);
+    const loginAt = Date.now();
     await uiPage.click('button[type="submit"]');
-    await waitFor(async () => (await getStatus(proxyPort)).loggedIn === true, { label: '登录成功状态' });
-    await waitFor(
-      () => context.pages().some((page) => page.url().includes(`/http/${ENC}/`)),
-      { label: '登录后窗口留在平台' }
+    const loggedInStatus = await waitFor(
+      async () => {
+        const status = await getStatus(proxyPort);
+        return status.loggedIn && status.browserMode === 'headless' && !status.loginWindow && !status.windowVisible
+          ? status
+          : null;
+      },
+      { timeout: 20000, label: '登录成功后切到后台无窗口模式' }
     );
-    console.log('[4] 正常登录后 /user/info 有效，窗口留在平台 ✓');
+    assert.equal(loggedInStatus.browserMode, 'headless');
+    assert.equal(loggedInStatus.windowVisible, false);
+    assert.equal(browser.isConnected(), false, '旧可见窗口浏览器应已关闭');
+    await waitFor(async () => !(await portAlive(visiblePort)), {
+      timeout: 10000,
+      label: '旧可见窗口 CDP 端口关闭',
+    });
+    console.log(`[4] 登录后 ${Date.now() - loginAt}ms 自动关闭可见窗口，切到后台无窗口模式 ✓`);
+    fresh = await connectFresh(portFile);
+    browser = fresh.browser;
+    devPort = fresh.port;
+    context = browser.contexts()[0];
 
     const modelsRes = await fetch(`${proxyBase}/v1/models`);
     assert.equal(modelsRes.status, 200);
@@ -345,11 +399,6 @@ async function main() {
     assert.ok(ids.includes('DeepSeek-V4.1-Flash'));
     assert.ok(ids.includes('GLM-5.3'));
     console.log(`[5] GET /v1/models -> 200，模型：${ids.join(', ')} ✓`);
-
-    const openPlatformRes = await fetch(`${proxyBase}/__hfut/open-platform`, { method: 'POST' });
-    assert.equal(openPlatformRes.status, 200);
-    assert.equal((await openPlatformRes.json()).loginRequired, false);
-    console.log('[5b] 用量卡片操作可在专用 Chrome 中切回 AI4S 平台 ✓');
 
     const echoBody = JSON.stringify({ hello: 'world', n: 42 });
     const echoRes = await fetch(`${proxyBase}/v1/echo?foo=bar`, {
@@ -404,15 +453,16 @@ async function main() {
     const statusRestart = await waitFor(
       async () => {
         const s = await getStatus(proxyPort);
-        return s.loggedIn ? s : null;
+        return s.loggedIn && s.browserMode === 'headless' && !s.windowVisible ? s : null;
       },
       { label: '重启后仍已登录' }
     );
     assert.equal(statusRestart.loggedIn, true);
+    assert.equal(statusRestart.browserMode, 'headless');
     assert.equal(mock.stats.loginHits, loginHitsBeforeRestart, '重启不应重新要求登录');
     const modelsAgain = await fetch(`${proxyBase}/v1/models`);
     assert.equal(modelsAgain.status, 200);
-    console.log('[9] 停止并重启工具后，同 profile/会话仍在，无需重新登录 ✓');
+    console.log('[9] 停止并重启工具后，后台无窗口会话仍在，无需重新登录 ✓');
 
     // 让模拟网关的会话失效，下一次请求应返回 401 并弹出登录页。
     const expireRes = await fetch(`${gatewayUrl}/__mock_expire`, { method: 'POST' });
@@ -422,30 +472,68 @@ async function main() {
     const expiredBody = await expiredRes.json();
     assert.equal(expiredBody.error.type, 'webvpn_auth_required');
     await waitFor(
-      () => context.pages().some((page) => page.url().endsWith('/login')),
-      { label: '过期后切回登录页' }
+      async () => {
+        const status = await getStatus(proxyPort);
+        return status.browserMode === 'window' && status.loginWindow && !status.loggedIn;
+      },
+      { timeout: 15000, label: '过期后弹出可见登录窗口' }
     );
     await waitFor(async () => (await getStatus(proxyPort)).loggedIn === false, { label: '过期状态' });
-    console.log('[10] 会话过期：代理返回 401 并自动切回登录窗口 ✓');
+    fresh = await connectFresh(portFile);
+    browser = fresh.browser;
+    devPort = fresh.port;
+    const visiblePort2 = fresh.port;
+    context = browser.contexts()[0];
+    console.log('[10] 会话过期：代理返回 401 并弹出可见登录窗口 ✓');
 
     // 在重新出现的登录页上再次正常登录，下一次请求应恢复。
     const loginPage2 = await waitFor(
       () => context.pages().find((page) => page.url().endsWith('/login')),
-      { label: '第二次登录页' }
+      { timeout: 15000, label: '第二次登录页' }
     );
     await loginPage2.fill('input[name="username"]', MOCK_USER);
     await loginPage2.fill('input[name="password"]', MOCK_PASS);
+    const reloginAt = Date.now();
     await loginPage2.click('button[type="submit"]');
-    await waitFor(async () => (await getStatus(proxyPort)).loggedIn === true, { label: '重新登录成功' });
     await waitFor(
-      () => context.pages().some((page) => page.url().includes(`/http/${ENC}/`)),
-      { label: '重新登录后回到平台' }
+      async () => {
+        const status = await getStatus(proxyPort);
+        return status.loggedIn && status.browserMode === 'headless' && !status.loginWindow && !status.windowVisible;
+      },
+      { timeout: 20000, label: '重新登录成功后自动切回后台无窗口模式' }
     );
+    assert.equal(browser.isConnected(), false, '重新登录时的可见窗口应已关闭');
+    await waitFor(async () => !(await portAlive(visiblePort2)), {
+      timeout: 10000,
+      label: '重新登录后的旧窗口 CDP 端口关闭',
+    });
+    fresh = await connectFresh(portFile);
+    browser = fresh.browser;
+    devPort = fresh.port;
+    context = browser.contexts()[0];
     const recovered = await fetch(`${proxyBase}/v1/models`);
     assert.equal(recovered.status, 200);
     const recoveredJson = await recovered.json();
     assert.ok(recoveredJson.data.some((m) => m.id === 'DeepSeek-V4.1-Flash'));
-    console.log('[11] 重新登录后，下一次请求恢复正常 200 ✓');
+    console.log(`[11] 重新登录后 ${Date.now() - reloginAt}ms 自动收起窗口，下一次请求恢复正常 200 ✓`);
+
+    // 只有用户主动点「打开 AI4S 平台」时才保留可见平台窗口。
+    const openPlatformRes = await fetch(`${proxyBase}/__hfut/open-platform`, { method: 'POST' });
+    assert.equal(openPlatformRes.status, 200);
+    assert.equal((await openPlatformRes.json()).loginRequired, false);
+    await waitFor(async () => (await getStatus(proxyPort)).browserMode === 'window', {
+      timeout: 15000,
+      label: '用户主动打开平台窗口',
+    });
+    fresh = await connectFresh(portFile);
+    browser = fresh.browser;
+    devPort = fresh.port;
+    context = browser.contexts()[0];
+    await waitFor(
+      () => context.pages().some((page) => page.url().includes(`/http/${ENC}/`)),
+      { timeout: 15000, label: '用户主动打开平台页面' }
+    );
+    console.log('[11b] 只有用户主动点击「打开 AI4S 平台」时才显示可见平台窗口 ✓');
 
     // 安全与隐私检查：日志不能出现 Cookie、密码或 Cookie 请求头。
     const allLogs = [cli.logs.join(''), cli2.logs.join('')].join('\n');
@@ -490,10 +578,28 @@ async function main() {
     assert.equal(cdpClosed, true, 'stop 后专用 Chrome 应已关闭');
     console.log('[13] stop 关闭专用 Chrome，不残留后台进程 ✓');
 
+    // 完整退出后再次启动（同一 profile）：会话应随浏览器会话恢复，继续无窗口运行。
+    const hitsBeforeColdRestart = mock.stats.loginHits;
+    cli3 = startCli({ gatewayUrl, dataDir, proxyPort, label: 'third' });
+    const statusCold = await waitFor(
+      async () => {
+        const s = await getStatus(proxyPort).catch(() => null);
+        return s && s.loggedIn && s.browserMode === 'headless' && !s.windowVisible ? s : null;
+      },
+      { timeout: 20000, label: '完整停止后重启复用后台会话' }
+    );
+    assert.equal(statusCold.browserMode, 'headless');
+    assert.equal(statusCold.windowVisible, false);
+    assert.equal(mock.stats.loginHits, hitsBeforeColdRestart, '会话仍在时重启不应重新登录');
+    const modelsCold = await fetch(`${proxyBase}/v1/models`);
+    assert.equal(modelsCold.status, 200);
+    console.log('[14] stop 后重新启动：无需登录，直接以后台无窗口模式复用会话 ✓');
+
     console.log('\n全部模拟端到端检查通过。');
   } finally {
     if (cli?.child && cli.child.exitCode === null) await stopCli(cli.child);
     if (cli2?.child && cli2.child.exitCode === null) await stopCli(cli2.child);
+    if (cli3?.child && cli3.child.exitCode === null) await stopCli(cli3.child);
     if (browser && connected) {
       try {
         const cdp = await browser.newBrowserCDPSession();
@@ -504,6 +610,9 @@ async function main() {
       } catch {}
       await sleep(500);
     }
+    try {
+      spawnSync('/usr/bin/pkill', ['-f', dataDir]);
+    } catch {}
     try {
       await new Promise((resolve) => mock.server.close(resolve));
     } catch {}

@@ -40,20 +40,20 @@ function readOption(args, index, name) {
 function printHelp() {
   console.log(`hfut-ai v${VERSION} — HFUT AI 本地助手
 
-在专用 Chrome 窗口里正常登录一次学校统一认证，然后通过仅监听 127.0.0.1 的本地代理使用 AI4S 平台模型。
+需要登录时弹出一个专用 Chrome 窗口完成学校统一认证，登录完成后窗口自动关闭，后台无窗口运行本地代理。
 不读取你日常 Chrome 的 Cookie 数据库，不使用 macOS Keychain，不自动填表，不保存密码。
 
 用法:
   hfut-ai start [--target <URL>] [--port <端口>] [--no-window]
-      启动（或复用）工具专用 Chrome，需要时弹出真实登录窗口，并开启本地反向代理。
+      后台无窗口启动本地反向代理；只有需要登录时才弹出真实 Chrome 窗口，登录完成后自动收起。
       --target      内网目标，默认 ${DEFAULT_TARGET}
       --port        本地端口，默认 ${DEFAULT_PORT}
-      --no-window   无窗口模式（仅用于自动化测试；正常登录请勿使用）
+      --no-window   强制无窗口模式（仅用于自动化测试；正常登录请勿使用）
       本地 Base URL 填：http://127.0.0.1:<端口>/v1
       示例：hfut-ai start --target http://172.31.243.207 --port 8787
 
   hfut-ai open <内网URL>
-      在工具浏览器窗口中打开经网关转换后的页面（需要时先弹出登录窗口）。
+      在可见的工具浏览器窗口中打开经网关转换后的页面（需要时先弹出登录窗口）。
       示例：hfut-ai open http://172.31.243.207
 
   hfut-ai status
@@ -66,7 +66,7 @@ function printHelp() {
       清除工具专用 Chrome profile 里的登录状态（不影响日常 Chrome）。
 
   hfut-ai stop [--port <端口>]
-      关闭正在运行的本地代理和工具专用 Chrome 浏览器（保留 profile 目录）。
+      关闭正在运行的本地代理和后台工具浏览器（保留 profile 目录）。
 
 环境变量:
   HFUT_AI_DATA_DIR     工具数据目录（默认 ~/.local/share/hfut-ai）
@@ -75,7 +75,7 @@ function printHelp() {
   HFUT_AI_GATEWAY      覆盖学校网关地址（测试/自部署用）
 
 会话过期时：本地代理返回 401（type: webvpn_auth_required），同时自动切回/打开登录窗口；
-在窗口中重新登录后，下一次请求即可继续使用。`);
+登录成功后窗口会自动关闭并恢复后台无窗口模式，下一次请求即可继续使用。`);
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -212,16 +212,16 @@ async function cmdStart(args) {
   }
 
   if (state.ok) {
-    console.log('已登录。');
-    await session.showPlatform();
-    console.log('平台页面已在工具浏览器中打开。');
+    console.log('已登录，后台无窗口运行中。');
   } else {
-    console.log('尚未登录，正在打开学校登录窗口，请在浏览器窗口中正常登录…');
+    console.log('尚未登录，正在打开学校登录窗口，请在浏览器窗口中正常登录（登录完成后窗口会自动关闭）…');
     session
       .startLoginWatcher({ quiet: false, timeoutMs: 0 })
       .catch((error) => console.error('登录流程出错：' + error.message));
   }
-  console.log('按 Ctrl+C 停止本地代理（浏览器窗口保持打开以保留登录态；用 hfut-ai stop 关闭浏览器）。');
+  console.log(
+    '按 Ctrl+C 停止本地代理（后台无窗口浏览器保持运行以保留会话；用 hfut-ai stop 彻底关闭）。'
+  );
 
   const shutdown = async () => {
     try {
@@ -260,7 +260,7 @@ async function cmdOpen(args) {
   });
   normalizeInputUrl(input);
 
-  await session.ensureBrowser();
+  await session.ensureBrowser({ visible: true });
   let state = null;
   try {
     state = await session.checkAuth();
