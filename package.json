@@ -1,6 +1,6 @@
 {
   "name": "hfut-ai",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "HFUT AI: sign in to the official HFUT AI4S platform in a real Chrome window and use its models from Magpie or any OpenAI-compatible client through a loopback-only proxy. No cookie export.",
   "type": "module",
   "main": "./src/magpie-plugin.mjs",
@@ -34,11 +34,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/yb0554/hfut-ai.git"
+    "url": "git+https://github.com/imeggjun/hfut-ai.git"
   },
-  "homepage": "https://github.com/yb0554/hfut-ai#readme",
+  "homepage": "https://github.com/imeggjun/hfut-ai#readme",
   "bugs": {
-    "url": "https://github.com/yb0554/hfut-ai/issues"
+    "url": "https://github.com/imeggjun/hfut-ai/issues"
   },
   "engines": {
     "node": ">=22"
@@ -48,7 +48,7 @@
   },
   "magpie": {
     "name": "HFUT AI",
-    "icon": "https://raw.githubusercontent.com/yb0554/hfut-ai/main/assets/hfut-logo.png",
+    "icon": "https://raw.githubusercontent.com/imeggjun/hfut-ai/main/assets/hfut-logo.png",
     "summary": {
       "zh": "在浏览器窗口正常登录学校统一认证，把 AI4S 平台的官方模型接入 Magpie。",
       "en": "Sign in to the university AI4S platform in a browser window and use its official models from Magpie."

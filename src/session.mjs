@@ -352,6 +352,7 @@ export class WebVpnSession {
 
   async getEnginePage() {
     await this.ensureBrowser();
+    await this._ensureBinding();
     if (this.enginePage && !this.enginePage.isClosed()) {
       try {
         if (new URL(this.enginePage.url()).origin === this.gatewayOrigin) return this.enginePage;

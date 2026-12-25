@@ -1,13 +1,13 @@
 # 实测记录
 
-测试日期：2026-12-25（北京时间晚间）。环境：macOS arm64、Node.js 22.23.5、Google Chrome、Magpie 0.1.7042，通过 HFUT WebVPN 在校园网环境访问 AI4S 平台。
+测试日期：2026-12-25（北京时间晚间）；0.2.0 自动化复测：2026-12-26。环境：macOS arm64、Node.js 22.23.5、Google Chrome、Magpie 0.1.7042，通过 HFUT WebVPN 在校园网环境访问 AI4S 平台。
 
 ## 功能验证
 
-- `npm test`：9/9 通过，覆盖 Wengine URL 转换、目标拼接、源码隐私检查和 Magpie 插件钩子。
-- `npm run test:e2e`：连续 3 次通过，共 13 项检查，使用本地模拟网关和假凭据，覆盖新 profile 登录、代理透传、SSE 流式、gzip、重启复用、会话过期重登、日志脱敏以及 `stop` 清理。
-- 真实环境：新版插件安装到本机 Magpie 后，复用专用 Chrome 的登录态并连接成功；`magpie plugin list` 显示 `HFUT AI` 已登录、4 个模型可用。
-- `magpie provider test hfut-ai <模型>`：4 个模型全部返回 `✓ chat`，当次耗时分别为 DeepSeek-V4.1-Flash 309 ms、GLM-5.3 508 ms、GLM-5.3-Flash 317 ms、Qwen3.8-Flash 278 ms。这项测试只发很小的请求，不代表长回答的速度。
+- `npm test`（0.2.0）：14/14 通过，覆盖 Wengine URL 转换、目标拼接、额度报告解析（含字段兼容）、Magpie 插件钩子、代理同源校验和源码隐私检查。
+- `npm run test:e2e`（0.2.0）：连续 3 次全部通过，每次 15 项检查，使用本地模拟网关和假凭据，覆盖新 profile 登录、代理透传、SSE 流式、gzip、用量操作、重启复用、会话过期重登、日志脱敏以及 `stop` 同时关闭代理和 Chrome。
+- 真实环境（0.1.0 阶段）：插件曾安装到本机 Magpie，复用专用 Chrome 的登录态并连接成功；`GET /v1/models` 与下方直接通过本地代理做的流式测速来自真实平台。后续会话过期，0.2.0 还需用户正常登录后复测新的额度卡片与分模型调用。
+- 注意：0.1.0 的 `magpie provider test` 只显示 4 次都成功，但当时刷新模型时错误地把所有模型都映射到了 DeepSeek，所以那份短耗时不能当作分模型性能依据。0.2.0 已修正 `api.id` 映射，待重新登录后再用 `magpie provider test hfut-ai <模型>` 复测。
 - 本地代理 `GET /v1/models`：3 次分别为 83 ms、67 ms、59 ms，中位数 67 ms。
 
 ## 速度样本

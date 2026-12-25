@@ -9,7 +9,18 @@ const PROVIDER_ID = 'hfut-ai';
 const PLACEHOLDER_KEY = 'local-browser-session';
 
 function createMockProxy() {
-  const state = { loggedIn: false, unauthorized: false, rejectKey: false, openLoginCalls: 0, lastAuthorization: null };
+  const state = {
+    loggedIn: false,
+    unauthorized: false,
+    rejectKey: false,
+    openLoginCalls: 0,
+    platformOpened: 0,
+    lastAuthorization: null,
+    usageUnauthorized: false,
+    usageRequiresKey: false,
+    usageAuthorization: null,
+    usageSawKey: false,
+  };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname === '/__hfut/status') {
@@ -21,6 +32,12 @@ function createMockProxy() {
       state.openLoginCalls += 1;
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (url.pathname === '/__hfut/open-platform' && req.method === 'POST') {
+      state.platformOpened += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, loginRequired: false }));
       return;
     }
     if (url.pathname === '/login') {
@@ -53,6 +70,75 @@ function createMockProxy() {
       );
       return;
     }
+    if (url.pathname.startsWith('/v2/')) {
+      state.usageAuthorization = req.headers.authorization || null;
+      if (req.headers.authorization) state.usageSawKey = true;
+      if (state.usageUnauthorized) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { type: 'webvpn_auth_required' } }));
+        return;
+      }
+      if (state.usageRequiresKey && !req.headers.authorization) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'login required' } }));
+        return;
+      }
+      if (url.pathname === '/v2/billing/me') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            unlimited: false,
+            daily_token_limit: 100000000,
+            daily_token_used: 928,
+            daily_request_limit: null,
+            daily_request_used: 5,
+            usage_day: '2026-12-25',
+          })
+        );
+        return;
+      }
+      if (url.pathname === '/v2/billing/me/usage-overview') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            days: 30,
+            model_summary: { total_tokens: 922, input_tokens: 232, output_tokens: 690, api_requests: 4 },
+          })
+        );
+        return;
+      }
+      if (url.pathname === '/v2/my-models') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                name: 'DeepSeek-V4.1-Flash',
+                categories: ['llm'],
+                deleted_at: null,
+                usage: { request_count: 2, input_tokens: 100, output_tokens: 400 },
+              },
+              {
+                name: 'GLM-5.3',
+                categories: ['llm'],
+                deleted_at: null,
+                usage: { request_count: 1, input_tokens: 80, output_tokens: 342 },
+              },
+              {
+                name: 'Qwen3.8-Flash',
+                categories: ['llm'],
+                deleted_at: null,
+                usage: { request_count: 0, input_tokens: 0, output_tokens: 0 },
+              },
+            ],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+      return;
+    }
     res.writeHead(404);
     res.end();
   });
@@ -66,7 +152,7 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
   const base = `http://127.0.0.1:${port}`;
 
   try {
-    const hooks = await plugin.server({}, { port });
+    const hooks = await plugin.server({ magpie: { cardActions: true } }, { port });
     assert.equal(typeof hooks.config, 'function');
     assert.equal(hooks.auth.provider, PROVIDER_ID);
     assert.equal(hooks.provider.id, PROVIDER_ID);
@@ -79,30 +165,47 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
     assert.ok(provider.models['DeepSeek-V4.1-Flash']);
     assert.ok(provider.models['GLM-5.3']);
 
+    const magpieProvider = {
+      models: Object.fromEntries(
+        Object.entries(provider.models).map(([id, model]) => [
+          id,
+          {
+            ...model,
+            id,
+            api: { id, url: `${base}/v1`, npm: '@ai-sdk/openai-compatible' },
+          },
+        ])
+      ),
+    };
+
     const models = await hooks.provider.models(
-      { models: provider.models },
+      magpieProvider,
       { auth: { type: 'api', key: TEST_API_KEY } }
     );
     assert.deepEqual(Object.keys(models).sort(), ['DeepSeek-V4.1-Flash', 'GLM-5.3', 'Mock-New-Model']);
+    assert.equal(models['DeepSeek-V4.1-Flash'].api.id, 'DeepSeek-V4.1-Flash');
+    assert.equal(models['GLM-5.3'].api.id, 'GLM-5.3', '刷新后的模型不能沿用 DeepSeek 的 API id');
+    assert.equal(models['Mock-New-Model'].api.id, 'Mock-New-Model');
+    assert.equal(models['Mock-New-Model'].api.url, `${base}/v1`);
     assert.equal(models['Mock-New-Model'].name, 'Mock New Model');
     assert.equal(models['Mock-New-Model'].limit.context, 65536);
     assert.equal(mock.state.lastAuthorization, `Bearer ${TEST_API_KEY}`);
 
     await assert.rejects(
-      () => hooks.provider.models({ models: provider.models }, { auth: { type: 'api', key: PLACEHOLDER_KEY } }),
+      () => hooks.provider.models(magpieProvider, { auth: { type: 'api', key: PLACEHOLDER_KEY } }),
       (error) => error.signIn === 'expired' && error.message.includes('API Key')
     );
 
     mock.state.unauthorized = true;
     await assert.rejects(
-      () => hooks.provider.models({ models: provider.models }, { auth: { type: 'api', key: TEST_API_KEY } }),
+      () => hooks.provider.models(magpieProvider, { auth: { type: 'api', key: TEST_API_KEY } }),
       (error) => error.signIn === 'expired'
     );
     mock.state.unauthorized = false;
 
     mock.state.rejectKey = true;
     await assert.rejects(
-      () => hooks.provider.models({ models: provider.models }, { auth: { type: 'api', key: TEST_API_KEY } }),
+      () => hooks.provider.models(magpieProvider, { auth: { type: 'api', key: TEST_API_KEY } }),
       (error) => error.signIn === 'expired' && error.message.includes('API Key')
     );
     mock.state.rejectKey = false;
@@ -137,6 +240,7 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
     const flow = await oauthMethod.authorize(undefined, { signal: new AbortController().signal });
     assert.equal(flow.url, `${base}/login`);
     assert.equal(flow.method, 'auto');
+    assert.equal(flow.opened, true);
     assert.ok(mock.state.openLoginCalls >= 1);
 
     const pendingCallback = flow.callback('', {});
@@ -145,6 +249,17 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
     }, 250);
     const result = await pendingCallback;
     assert.deepEqual(result, { type: 'success', key: PLACEHOLDER_KEY, accountId: PROVIDER_ID });
+
+    const reflow = await oauthMethod.authorize(undefined, {
+      signal: new AbortController().signal,
+      account: { type: 'api', key: TEST_API_KEY },
+    });
+    const preserved = await reflow.callback('', { signal: new AbortController().signal });
+    assert.deepEqual(
+      preserved,
+      { type: 'success', key: TEST_API_KEY, accountId: PROVIDER_ID },
+      '已有 API Key 时重新登录不应被占位标记覆盖'
+    );
 
     // API Key 方式：未登录时先弹登录窗口并等待，随后验证 Key。
     mock.state.loggedIn = false;
@@ -170,6 +285,76 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
     aborted.abort();
     const flow2 = await oauthMethod.authorize(undefined, { signal: aborted.signal });
     assert.equal(flow2.type, 'failed');
+
+    mock.state.loggedIn = true;
+    const usage = await hooks.auth.usage(
+      async () => ({ type: 'api', key: TEST_API_KEY }),
+      provider,
+      { asked: true }
+    );
+    assert.equal(usage.plan, 'AI4S · 每日 1 亿 Token');
+    const usageNames = usage.windows.map((window) => window.name);
+    assert.deepEqual(usageNames.slice(0, 3), ['今日 Token', '今日请求', '近 30 天']);
+    assert.ok(usageNames.includes('DeepSeek-V4.1-Flash'));
+    assert.ok(usageNames.includes('GLM-5.3'));
+    assert.equal(usage.windows[0].amount, 928);
+    assert.equal(usage.windows[0].limit, 100000000);
+    assert.ok(usage.windows[0].used > 0.0009 && usage.windows[0].used < 0.001);
+    assert.equal(usage.windows[0].resetsAt, '2026-12-26T00:00:00.000Z');
+    assert.ok(usage.windows[0].display.includes('还剩 9999.9 万'));
+    assert.equal(usage.windows[1].aside, true);
+    assert.equal(
+      usage.windows.find((window) => window.name === 'DeepSeek-V4.1-Flash').display,
+      '500 Token · 2 次'
+    );
+    assert.equal(
+      usage.windows.find((window) => window.name === 'GLM-5.3').display,
+      '422 Token · 1 次'
+    );
+    assert.equal(mock.state.usageSawKey, false, '优先使用浏览器会话读取额度');
+    assert.deepEqual(
+      usage.actions.map((action) => action.id),
+      ['open-platform', 'open-login']
+    );
+
+    mock.state.usageRequiresKey = true;
+    const keyedUsage = await hooks.auth.usage(
+      async () => ({ type: 'api', key: TEST_API_KEY }),
+      provider,
+      { asked: true }
+    );
+    assert.equal(keyedUsage.windows[0].name, '今日 Token');
+    assert.equal(mock.state.usageSawKey, true);
+    assert.equal(mock.state.usageAuthorization, `Bearer ${TEST_API_KEY}`);
+
+    mock.state.usageSawKey = false;
+    const missingKeyUsage = await hooks.auth.usage(
+      async () => ({ type: 'api', key: PLACEHOLDER_KEY }),
+      provider,
+      { asked: true }
+    );
+    assert.ok(missingKeyUsage.error.includes('AI4S API Key'));
+    assert.equal(missingKeyUsage.windows.length, 0);
+    mock.state.usageRequiresKey = false;
+    mock.state.usageSawKey = false;
+
+    mock.state.usageUnauthorized = true;
+    const expiredUsage = await hooks.auth.usage(
+      async () => ({ type: 'api', key: TEST_API_KEY }),
+      provider,
+      { asked: true }
+    );
+    assert.equal(expiredUsage.signIn, 'expired');
+    assert.equal(expiredUsage.windows.length, 0);
+    mock.state.usageUnauthorized = false;
+
+    const platformAction = await hooks.auth.action(null, provider, { id: 'open-platform' });
+    assert.ok(platformAction.message.includes('打开'));
+    assert.equal(mock.state.platformOpened, 1);
+    const loginCallsBeforeAction = mock.state.openLoginCalls;
+    const loginAction = await hooks.auth.action(null, provider, { id: 'open-login' });
+    assert.ok(loginAction.message.includes('登录窗口'));
+    assert.ok(mock.state.openLoginCalls > loginCallsBeforeAction);
   } finally {
     await new Promise((resolve) => mock.server.close(resolve));
   }

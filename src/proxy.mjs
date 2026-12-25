@@ -25,11 +25,13 @@ const DROP_REQUEST_HEADERS = new Set([
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
-function corsOrigin(value) {
+function corsOrigin(value, port) {
   if (!value) return null;
   try {
     const parsed = new URL(value);
-    return LOOPBACK_HOSTS.has(parsed.hostname) ? parsed.origin : null;
+    if (parsed.protocol !== 'http:' || !LOOPBACK_HOSTS.has(parsed.hostname)) return null;
+    const originPort = Number(parsed.port || 80);
+    return originPort === Number(port) ? parsed.origin : null;
   } catch {
     return null;
   }
@@ -116,12 +118,17 @@ export function createLocalProxy({
   target,
   port,
   gateway = session.gateway,
-  version = '0.1.0',
+  version = '0.2.0',
   log = console.log,
   logRequests = (process.env.HFUT_AI_LOG ?? process.env.HFUT_WEBVPN_LOG) !== '0',
 } = {}) {
   const startedAt = Date.now();
-  const reservedPaths = new Set(['/__hfut/status', '/__hfut/open-login', '/login']);
+  const reservedPaths = new Set([
+    '/__hfut/status',
+    '/__hfut/open-login',
+    '/__hfut/open-platform',
+    '/login',
+  ]);
 
   function triggerLogin() {
     if (session.loginTask) return;
@@ -189,9 +196,9 @@ export function createLocalProxy({
     }
 
     const originHeader = req.headers.origin;
-    const allowedOrigin = corsOrigin(originHeader);
+    const allowedOrigin = corsOrigin(originHeader, port);
     if (originHeader && !allowedOrigin) {
-      return sendJson(res, 403, errorBody('不接受来自非本机网页的跨域请求', 'webvpn_forbidden_origin'));
+      return sendJson(res, 403, errorBody('不接受来自其他网页的跨域请求', 'webvpn_forbidden_origin'));
     }
     const corsHeaders = allowedOrigin
       ? {
@@ -220,6 +227,7 @@ export function createLocalProxy({
         200,
         {
           ok: true,
+          pid: process.pid,
           loggedIn: Boolean(session.authState.ok),
           loginWindow: Boolean(session.loginFlowActive),
           target,
@@ -244,6 +252,26 @@ export function createLocalProxy({
         triggerLogin();
       }
       return sendJson(res, 200, { ok: true }, corsHeaders);
+    }
+
+    if (pathname === '/__hfut/open-platform') {
+      if (req.method !== 'POST') {
+        return sendJson(res, 405, errorBody('仅支持 POST', 'webvpn_method_not_allowed'), corsHeaders);
+      }
+      let state;
+      try {
+        state = await session.checkAuth();
+      } catch {
+        state = { ok: false };
+      }
+      if (!state.ok) {
+        triggerLogin();
+        return sendJson(res, 200, { ok: true, loginRequired: true }, corsHeaders);
+      }
+      session
+        .showPlatform()
+        .catch((error) => log(`打开平台页面时出现提示：${String(error.message).split('\n')[0]}`));
+      return sendJson(res, 200, { ok: true, loginRequired: false }, corsHeaders);
     }
 
     if (pathname === '/login') {

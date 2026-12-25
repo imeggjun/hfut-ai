@@ -5,12 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { buildUsageReport } from './platform.mjs';
 
 const PROVIDER_ID = 'hfut-ai';
 const DEFAULT_PORT = 8787;
 const DEFAULT_TARGET = 'http://172.31.243.207';
 const ACCOUNT_ID = 'hfut-ai';
 const PLACEHOLDER_KEY = 'local-browser-session';
+const PLUGIN_VERSION = JSON.parse(
+  fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+).version;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -35,9 +39,12 @@ function resolveOptions(options = {}) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('HFUT AI 插件端口无效：需要 1-65535 之间的整数');
   }
-  const target = String(
+  let target = String(
     options.target ?? process.env.HFUT_AI_TARGET ?? process.env.HFUT_WEBVPN_TARGET ?? DEFAULT_TARGET
   );
+  try {
+    target = new URL(target).href;
+  } catch {}
   const gateway = options.gateway ?? process.env.HFUT_AI_GATEWAY ?? process.env.HFUT_WEBVPN_GATEWAY;
   const configuredDataDir =
     options.dataDir ?? process.env.HFUT_AI_DATA_DIR ?? process.env.HFUT_WEBVPN_DATA_DIR;
@@ -88,8 +95,9 @@ function findCli() {
   throw new Error('找不到 hfut-ai 命令行入口，请重新安装插件（npm 包应包含 bin/hfut-ai.mjs）。');
 }
 
-function createPlugin(options = {}) {
+function createPlugin(options = {}, pluginInput = {}) {
   const cfg = resolveOptions(options);
+  const canUseActions = pluginInput?.magpie?.cardActions === true;
   let starting = null;
 
   async function getHealth() {
@@ -106,9 +114,44 @@ function createPlugin(options = {}) {
     }
   }
 
+  async function stopStaleDaemon(health) {
+    let pid = Number(health?.pid);
+    if (!Number.isInteger(pid) || pid <= 1) {
+      const found = spawnSync(
+        '/usr/sbin/lsof',
+        ['-nP', `-iTCP:${cfg.port}`, '-sTCP:LISTEN', '-t'],
+        { encoding: 'utf8', timeout: 2000 }
+      );
+      pid = Number(String(found.stdout || '').trim().split(/\s+/)[0]);
+    }
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return false;
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      return false;
+    }
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      await sleep(120);
+      if (!(await getHealth())) return true;
+    }
+    return false;
+  }
+
   async function ensureDaemon() {
-    const health = await getHealth();
-    if (health) return health;
+    let health = await getHealth();
+    if (health?.version && health.version !== PLUGIN_VERSION) {
+      if (await stopStaleDaemon(health)) health = null;
+    }
+    if (health) {
+      if (health.target && health.target !== cfg.target) {
+        throw new Error(
+          `本地端口 ${cfg.port} 已运行另一个 HFUT AI 代理（目标 ${health.target}）。` +
+            `请把 HFUT_AI_PORT 改成其他端口，或先停止旧代理。`
+        );
+      }
+      return health;
+    }
     if (!starting) {
       starting = (async () => {
         const node = findNode(options);
@@ -202,6 +245,15 @@ function createPlugin(options = {}) {
     return typeof key === 'string' && key.length > 0 && key !== PLACEHOLDER_KEY;
   }
 
+  function apiKeyFromAuth(auth) {
+    if (!auth || typeof auth !== 'object') return null;
+    const candidates = auth.type === 'oauth' ? [auth.access, auth.key] : [auth.key];
+    for (const candidate of candidates) {
+      if (isRealApiKey(candidate)) return String(candidate);
+    }
+    return null;
+  }
+
   async function validateApiKey(apiKey, signal) {
     const timeout = AbortSignal.timeout(20000);
     const combined =
@@ -211,6 +263,65 @@ function createPlugin(options = {}) {
       cache: 'no-store',
       signal: combined,
     });
+  }
+
+  async function fetchPlatformJson(pathname, auth, signal) {
+    const timeout = AbortSignal.timeout(15000);
+    const combined =
+      signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : signal || timeout;
+    const apiKey = apiKeyFromAuth(auth);
+    const request = (withKey) =>
+      fetch(`${cfg.base}${pathname}`, {
+        cache: 'no-store',
+        headers: {
+          accept: 'application/json',
+          ...(withKey && apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+        },
+        signal: combined,
+      });
+
+    let response = await request(false);
+    if (response.status === 401) {
+      const info = await responseErrorInfo(response);
+      if (info.type === 'webvpn_auth_required') {
+        const error = new Error('学校统一认证已过期，已在专用 Chrome 窗口打开登录页。完成登录后重试即可。');
+        error.signIn = 'expired';
+        throw error;
+      }
+      if (!apiKey) {
+        const error = new Error(
+          '读取额度需要 AI4S API Key：请在 Magpie 的 HFUT AI 插件里选择「② 填写 AI4S API Key」，密钥在平台「API 密钥」页创建。'
+        );
+        throw error;
+      }
+      if (apiKey) response = await request(true);
+    }
+    if (response.status === 401) {
+      const info = await responseErrorInfo(response);
+      if (info.type === 'webvpn_auth_required') {
+        const error = new Error('学校统一认证已过期，已在专用 Chrome 窗口打开登录页。完成登录后重试即可。');
+        error.signIn = 'expired';
+        throw error;
+      }
+      const reason = String(info.message || '').trim().slice(0, 180);
+      throw new Error(reason ? `AI4S 平台拒绝了用量请求：${reason}` : 'AI4S 平台拒绝了用量请求（HTTP 401）。');
+    }
+    if (!response.ok) throw new Error(`AI4S 平台返回 HTTP ${response.status}`);
+    try {
+      return await response.json();
+    } catch {
+      throw new Error('AI4S 平台返回了无法解析的额度数据');
+    }
+  }
+
+  function usageActions() {
+    if (!canUseActions) return {};
+    return {
+      actions: [
+        { id: 'open-platform', label: '打开 AI4S 平台' },
+        { id: 'open-login', label: '切换登录窗口' },
+      ],
+    };
   }
 
   const seedModels = {
@@ -253,23 +364,25 @@ function createPlugin(options = {}) {
         {
           type: 'oauth',
           label: '① 登录 HFUT AI（弹出浏览器窗口）',
-          async authorize(_inputs, { signal: authorizeSignal } = {}) {
+          async authorize(_inputs, { signal: authorizeSignal, account } = {}) {
             const health = await ensureDaemon();
             if (authorizeSignal?.aborted) return { type: 'failed', error: '登录已取消' };
             if (!health.loggedIn) {
               await fetch(`${cfg.base}/__hfut/open-login`, { method: 'POST' }).catch(() => {});
             }
+            const preservedKey = apiKeyFromAuth(account);
             return {
               url: `${cfg.base}/login`,
               instructions:
-                '请在弹出的专用 Chrome 窗口中使用学校统一身份认证登录 AI4S 平台。登录后如需调用模型，请在平台「API 密钥」页创建密钥，再回到 Magpie 的 HFUT AI 插件选择「② 填写 AI4S API Key」。',
+                '请在弹出的专用 Chrome 窗口中使用学校统一身份认证登录 AI4S 平台。登录后如需调用模型，请在平台「API 密钥」页创建密钥，再回到 Magpie 的 HFUT AI 插件选择「② 填写 AI4S API Key」；已保存密钥时重新登录会保留原密钥。',
               method: 'auto',
+              opened: true,
               async callback(_code, { signal } = {}) {
                 const state = await waitForLoggedIn(signal);
                 if (!state) {
                   return { type: 'failed', error: '等待学校登录超时或已取消。请重新登录。' };
                 }
-                return { type: 'success', key: PLACEHOLDER_KEY, accountId: ACCOUNT_ID };
+                return { type: 'success', key: preservedKey || PLACEHOLDER_KEY, accountId: ACCOUNT_ID };
               },
             };
           },
@@ -335,10 +448,94 @@ function createPlugin(options = {}) {
         },
       ],
 
+      async usage(getAuth, _provider, usageOptions = {}) {
+        const auth = await getAuth();
+        let health = await getHealth();
+        if (!health) {
+          if (usageOptions?.asked !== true) {
+            return {
+              plan: 'AI4S 科研一体化平台',
+              error: '本地代理尚未启动；开始使用任一模型或点“打开 AI4S 平台”后即可读取额度。',
+              windows: [],
+              ...usageActions(),
+            };
+          }
+          try {
+            health = await ensureDaemon();
+          } catch (error) {
+            return { error: `无法启动本地代理：${error.message}`, windows: [], ...usageActions() };
+          }
+        }
+        const signal = usageOptions?.signal;
+        const results = await Promise.allSettled([
+          fetchPlatformJson('/v2/billing/me', auth, signal),
+          fetchPlatformJson('/v2/billing/me/usage-overview?days=30', auth, signal),
+          fetchPlatformJson('/v2/my-models?page=-1', auth, signal),
+        ]);
+        if (signal?.aborted) {
+          const error = new Error('读取额度已取消');
+          error.name = 'AbortError';
+          throw error;
+        }
+        const expired = results.find((item) => item.status === 'rejected' && item.reason?.signIn === 'expired');
+        if (expired) {
+          return { error: expired.reason.message, signIn: 'expired', windows: [], ...usageActions() };
+        }
+        const [billing, overview, models] = results.map((item) =>
+          item.status === 'fulfilled' ? item.value : null
+        );
+        const report = buildUsageReport({ billing, overview, models });
+        if (!billing && !overview && !models) {
+          const firstReason = results.find((item) => item.status === 'rejected')?.reason?.message;
+          return {
+            plan: report.plan || 'AI4S 科研一体化平台',
+            error: firstReason || '平台暂时没有返回可用的额度数据。',
+            windows: [],
+            ...usageActions(),
+          };
+        }
+        if (!billing) {
+          const firstReason = results[0]?.reason?.message;
+          if (firstReason) report.error = `今日额度暂时不可用：${firstReason}`;
+        }
+        if (!report.plan) report.plan = 'AI4S 科研一体化平台';
+        return { ...report, ...usageActions() };
+      },
+
+      async action(_getAuth, _provider, { id } = {}) {
+        try {
+          await ensureDaemon();
+          if (id === 'open-platform') {
+            const response = await fetch(`${cfg.base}/__hfut/open-platform`, {
+              method: 'POST',
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data = await response.json().catch(() => ({}));
+            return {
+              message: data.loginRequired
+                ? '还在等待学校登录，请先在专用 Chrome 窗口中完成登录。'
+                : '已在专用 Chrome 中打开 AI4S 平台。',
+            };
+          }
+          if (id === 'open-login') {
+            const response = await fetch(`${cfg.base}/__hfut/open-login`, {
+              method: 'POST',
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return { message: '已切到专用 Chrome 登录窗口。' };
+          }
+          throw new Error('不支持的 HFUT AI 操作');
+        } catch (error) {
+          throw new Error(`操作失败：${error.message}`);
+        }
+      },
+
       async loader(getAuth) {
         const auth = await getAuth();
         if (!auth || (auth.type !== 'api' && auth.type !== 'oauth')) return {};
-        const apiKey = auth.type === 'api' && isRealApiKey(auth.key) ? String(auth.key) : null;
+        const apiKey = apiKeyFromAuth(auth);
         return {
           baseURL: `${cfg.base}/v1`,
           async fetch(input, init) {
@@ -352,7 +549,9 @@ function createPlugin(options = {}) {
             if (response.status === 401) {
               const info = await responseErrorInfo(response);
               if (info.type === 'webvpn_auth_required') {
-                const error = new Error('登录已过期，请在 Magpie 的 HFUT AI 插件中重新登录。');
+                const error = new Error(
+                  '学校登录已过期，已在专用 Chrome 窗口打开登录页；完成登录后重试即可。若窗口未出现，请在插件里重新登录。'
+                );
                 error.signIn = 'expired';
                 throw error;
               }
@@ -367,10 +566,10 @@ function createPlugin(options = {}) {
       id: PROVIDER_ID,
       async models(provider, { auth } = {}) {
         if (!auth) return provider.models;
-        const apiKey = auth.type === 'api' && isRealApiKey(auth.key) ? String(auth.key) : null;
+        const apiKey = apiKeyFromAuth(auth);
         if (!apiKey) {
           const error = new Error(
-            '尚未填写 AI4S API Key：请在 magpie 的插件登录里选择「② 填写 AI4S API Key」（密钥在平台「API 密钥」页创建）。'
+            '尚未填写 AI4S API Key：请在 Magpie 的插件登录里选择「② 填写 AI4S API Key」（密钥在平台「API 密钥」页创建）。'
           );
           error.signIn = 'expired';
           throw error;
@@ -392,8 +591,8 @@ function createPlugin(options = {}) {
           const info = await responseErrorInfo(response);
           const message =
             info.type === 'webvpn_auth_required'
-              ? '登录已过期或尚未登录，请在 Magpie 的 HFUT AI 插件中重新登录。'
-              : 'AI4S 平台未接受当前 API Key，请在 magpie 中重新填写 AI4S API Key。';
+              ? '学校登录已过期，已在专用 Chrome 窗口打开登录页；完成登录后重试即可。若窗口未出现，请在 Magpie 的 HFUT AI 插件中重新登录。'
+              : 'AI4S 平台未接受当前 API Key，请在 Magpie 中重新填写 AI4S API Key。';
           const error = new Error(message);
           error.signIn = 'expired';
           throw error;
@@ -413,7 +612,7 @@ function createPlugin(options = {}) {
             : [];
         if (!list.length) return provider.models;
 
-        const template = provider.models?.['DeepSeek-V4.1-Flash'] || {
+        const fallbackModel = {
           name: 'HFUT Model',
           limit: { context: 128000, output: 8192 },
           tool_call: true,
@@ -422,16 +621,29 @@ function createPlugin(options = {}) {
         for (const item of list) {
           const id = item?.id || item?.name;
           if (!id) continue;
+          const modelTemplate =
+            provider.models?.[id] || provider.models?.['DeepSeek-V4.1-Flash'] || fallbackModel;
+          const baseApi =
+            modelTemplate.api && typeof modelTemplate.api === 'object' ? modelTemplate.api : {};
           const contextLength = Number(
-            item.context_length || item.context_window || item.max_context_length || template.limit?.context
+            item.context_length ||
+              item.context_window ||
+              item.max_context_length ||
+              modelTemplate.limit?.context
           );
           models[id] = {
-            ...template,
+            ...modelTemplate,
             id,
             name: item.name || item.display_name || id,
+            api: {
+              ...baseApi,
+              id,
+              url: `${cfg.base}/v1`,
+              npm: baseApi.npm || '@ai-sdk/openai-compatible',
+            },
             limit: {
               context: Number.isFinite(contextLength) && contextLength > 0 ? contextLength : 128000,
-              output: template.limit?.output || 8192,
+              output: modelTemplate.limit?.output || 8192,
             },
           };
         }
@@ -443,5 +655,5 @@ function createPlugin(options = {}) {
 
 export default {
   id: 'hfut-ai',
-  server: async (input, options) => createPlugin(options)(input),
+  server: async (input, options) => createPlugin(options, input)(input),
 };

@@ -2,8 +2,10 @@
 // HFUT AI：合肥工业大学 AI4S 平台本地助手（网瑞达 Wengine 网关）
 // 正常浏览器登录窗口 + 仅监听 127.0.0.1 的本地反向代理。
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { WebVpnSession, defaultDataDir } from '../src/session.mjs';
 import { createLocalProxy } from '../src/proxy.mjs';
+import { buildUsageReport } from '../src/platform.mjs';
 import {
   DEFAULT_PORT,
   DEFAULT_TARGET,
@@ -57,11 +59,14 @@ function printHelp() {
   hfut-ai status
       检查工具浏览器里的登录是否有效。
 
+  hfut-ai usage [--json] [--port <端口>]
+      通过正在运行的本地代理读取平台每日额度、今日用量、近 30 天用量和分模型用量。
+
   hfut-ai logout
       清除工具专用 Chrome profile 里的登录状态（不影响日常 Chrome）。
 
-  hfut-ai stop
-      关闭工具专用 Chrome 浏览器（保留 profile 目录）。
+  hfut-ai stop [--port <端口>]
+      关闭正在运行的本地代理和工具专用 Chrome 浏览器（保留 profile 目录）。
 
 环境变量:
   HFUT_AI_DATA_DIR     工具数据目录（默认 ~/.local/share/hfut-ai）
@@ -71,6 +76,74 @@ function printHelp() {
 
 会话过期时：本地代理返回 401（type: webvpn_auth_required），同时自动切回/打开登录窗口；
 在窗口中重新登录后，下一次请求即可继续使用。`);
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function getDaemonHealth(port) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/__hfut/status`, {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data?.ok === true ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function findListeningPid(port) {
+  try {
+    const found = spawnSync(
+      '/usr/sbin/lsof',
+      ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'],
+      { encoding: 'utf8', timeout: 2000 }
+    );
+    const pid = Number(String(found.stdout || '').trim().split(/\s+/)[0]);
+    return Number.isInteger(pid) && pid > 1 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchLocalJson(port, pathname) {
+  const response = await fetch(`http://127.0.0.1:${port}${pathname}`, {
+    cache: 'no-store',
+    headers: { accept: 'application/json' },
+    signal: AbortSignal.timeout(15000),
+  });
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {}
+  if (!response.ok) {
+    const message = data?.error?.message || `本地代理返回 HTTP ${response.status}`;
+    throw new Error(String(message).slice(0, 300));
+  }
+  return data;
+}
+
+function parsePortOnlyArgs(command, args) {
+  let port = parsePort(process.env.HFUT_AI_PORT || process.env.HFUT_WEBVPN_PORT, DEFAULT_PORT);
+  let json = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--help' || arg === '-h') return { help: true, port, json };
+    if (arg === '--json' && command === 'usage') {
+      json = true;
+      continue;
+    }
+    const portOpt = readOption(args, i, '--port') || readOption(args, i, '-p');
+    if (portOpt) {
+      port = parsePort(portOpt.value);
+      i = portOpt.next;
+      continue;
+    }
+    fail(`未知的 ${command} 参数：${arg}`);
+  }
+  return { help: false, port, json };
 }
 
 async function cmdStart(args) {
@@ -225,6 +298,61 @@ async function cmdStatus() {
   return { shouldExit: true, code: 1 };
 }
 
+async function cmdUsage(args) {
+  const opts = parsePortOnlyArgs('usage', args);
+  if (opts.help) {
+    printHelp();
+    return { shouldExit: true, code: 0 };
+  }
+  const health = await getDaemonHealth(opts.port);
+  if (!health) {
+    fail(
+      `本地 HFUT AI 代理未运行（127.0.0.1:${opts.port}）。请先在 Magpie 中使用 HFUT AI，或运行 hfut-ai start。`
+    );
+  }
+  if (!health.loggedIn) {
+    await fetch(`http://127.0.0.1:${opts.port}/__hfut/open-login`, { method: 'POST' }).catch(() => {});
+    fail('尚未登录学校统一认证，已在专用 Chrome 打开登录窗口，请登录后再运行 hfut-ai usage。');
+  }
+  const results = await Promise.allSettled([
+    fetchLocalJson(opts.port, '/v2/billing/me'),
+    fetchLocalJson(opts.port, '/v2/billing/me/usage-overview?days=30'),
+    fetchLocalJson(opts.port, '/v2/my-models?page=-1'),
+  ]);
+  const [billing, overview, models] = results.map((item) =>
+    item.status === 'fulfilled' ? item.value : null
+  );
+  if (!billing && !overview && !models) {
+    const reason = results.find((item) => item.status === 'rejected')?.reason?.message;
+    fail(reason || '平台暂时没有返回可用的额度数据。');
+  }
+  const report = buildUsageReport({ billing, overview, models });
+  if (!report.plan) report.plan = 'AI4S 科研一体化平台';
+  if (!billing) {
+    const reason = results[0]?.reason?.message;
+    if (reason) report.error = `今日额度暂时不可用：${reason}`;
+  }
+  if (opts.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return { shouldExit: true, code: 0 };
+  }
+  console.log('HFUT AI 用量');
+  if (report.plan) console.log(`额度方案：${report.plan}`);
+  for (const window of report.windows) {
+    const text =
+      window.display ||
+      [window.name, window.amount != null && window.limit != null ? `${window.amount} / ${window.limit}` : null]
+        .filter(Boolean)
+        .join('：');
+    const reset = window.resetsAt
+      ? `（${new Date(window.resetsAt).toLocaleString('zh-CN', { hour12: false })} 重置）`
+      : '';
+    console.log(`- ${window.name}：${text}${reset}`);
+  }
+  if (report.error) console.log(`提示：${report.error}`);
+  return { shouldExit: true, code: 0 };
+}
+
 async function cmdLogout() {
   const session = new WebVpnSession({ dataDir: defaultDataDir(), gateway: gatewayBase() });
   await session.logout();
@@ -232,11 +360,29 @@ async function cmdLogout() {
   return { shouldExit: true, code: 0 };
 }
 
-async function cmdStop() {
+async function cmdStop(args) {
+  const opts = parsePortOnlyArgs('stop', args);
+  if (opts.help) {
+    printHelp();
+    return { shouldExit: true, code: 0 };
+  }
+  let daemonStopped = false;
+  const health = await getDaemonHealth(opts.port);
+  let pid = Number(health?.pid);
+  if ((!Number.isInteger(pid) || pid <= 1) && health) pid = findListeningPid(opts.port);
+  if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
+    try {
+      process.kill(pid, 'SIGTERM');
+      daemonStopped = true;
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && (await getDaemonHealth(opts.port))) await sleep(120);
+    } catch {}
+  }
   const session = new WebVpnSession({ dataDir: defaultDataDir(), gateway: gatewayBase() });
   const closed = await session.closeBrowser();
+  if (daemonStopped) console.log('已停止本地代理。');
   if (closed) console.log('已关闭工具专用 Chrome 浏览器。');
-  else console.log('工具专用 Chrome 浏览器未运行。');
+  if (!daemonStopped && !closed) console.log('本地代理和工具专用 Chrome 浏览器均未运行。');
   return { shouldExit: true, code: 0 };
 }
 
@@ -253,8 +399,9 @@ async function main() {
   if (command === 'start' || command === 'serve') return cmdStart(rest);
   if (command === 'open') return cmdOpen(rest);
   if (command === 'status' || command === 'check') return cmdStatus();
+  if (command === 'usage' || command === 'quota') return cmdUsage(rest);
   if (command === 'logout') return cmdLogout();
-  if (command === 'stop') return cmdStop();
+  if (command === 'stop') return cmdStop(rest);
   fail(`未知命令：${command}\n运行 hfut-ai --help 查看用法。`);
 }
 

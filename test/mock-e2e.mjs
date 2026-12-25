@@ -281,6 +281,7 @@ async function main() {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hfut-ai-e2e-'));
   const proxyBase = `http://127.0.0.1:${proxyPort}`;
   let cli = startCli({ gatewayUrl, dataDir, proxyPort, label: 'first' });
+  let cli2 = null;
   let browser = null;
   let connected = false;
 
@@ -289,6 +290,20 @@ async function main() {
     const status0 = await waitFor(() => getStatus(proxyPort), { label: '本地代理就绪' });
     assert.equal(status0.loggedIn, false);
     assert.equal(status0.ok, true);
+    assert.equal(Number.isInteger(status0.pid), true);
+    assert.equal(status0.version, '0.2.0');
+
+    const wrongOrigin = await fetch(`${proxyBase}/__hfut/status`, {
+      headers: { origin: 'http://127.0.0.1:9999' },
+    });
+    assert.equal(wrongOrigin.status, 403);
+    assert.equal((await wrongOrigin.json()).error.type, 'webvpn_forbidden_origin');
+    const ownOrigin = await fetch(`${proxyBase}/__hfut/status`, {
+      headers: { origin: proxyBase },
+    });
+    assert.equal(ownOrigin.status, 200);
+    assert.equal(ownOrigin.headers.get('access-control-allow-origin'), proxyBase);
+    console.log('[1b] 仅允许同源本机页面访问，其他 Origin 返回 403 ✓');
 
     // 连接工具自己的 Chrome，模拟用户在窗口里操作。
     const portFile = path.join(dataDir, 'chrome-profile', 'DevToolsActivePort');
@@ -330,6 +345,11 @@ async function main() {
     assert.ok(ids.includes('DeepSeek-V4.1-Flash'));
     assert.ok(ids.includes('GLM-5.3'));
     console.log(`[5] GET /v1/models -> 200，模型：${ids.join(', ')} ✓`);
+
+    const openPlatformRes = await fetch(`${proxyBase}/__hfut/open-platform`, { method: 'POST' });
+    assert.equal(openPlatformRes.status, 200);
+    assert.equal((await openPlatformRes.json()).loginRequired, false);
+    console.log('[5b] 用量卡片操作可在专用 Chrome 中切回 AI4S 平台 ✓');
 
     const echoBody = JSON.stringify({ hello: 'world', n: 42 });
     const echoRes = await fetch(`${proxyBase}/v1/echo?foo=bar`, {
@@ -380,7 +400,7 @@ async function main() {
     await stopCli(cli.child);
     await sleep(300);
     const loginHitsBeforeRestart = mock.stats.loginHits;
-    const cli2 = startCli({ gatewayUrl, dataDir, proxyPort, label: 'second' });
+    cli2 = startCli({ gatewayUrl, dataDir, proxyPort, label: 'second' });
     const statusRestart = await waitFor(
       async () => {
         const s = await getStatus(proxyPort);
@@ -437,16 +457,26 @@ async function main() {
     assert.ok(cli.logs.join('').includes('GET /v1/models -> 200'));
     console.log('[12] 日志仅含方法/路径/状态码，无 Cookie 或密码 ✓');
 
-    await stopCli(cli2.child);
-
-    // 验证 stop 能真正关闭专用 Chrome，避免测试或日常使用留下后台进程。
-    const stopResult = spawnSync(process.execPath, [cliPath, 'stop'], {
+    // 验证 stop 能真正关闭本地代理和专用 Chrome，避免测试或日常使用留下后台进程。
+    const stopResult = spawnSync(process.execPath, [cliPath, 'stop', '--port', String(proxyPort)], {
       cwd: root,
       env: { ...process.env, HFUT_AI_GATEWAY: gatewayUrl, HFUT_AI_DATA_DIR: dataDir },
       encoding: 'utf8',
       timeout: 20000,
     });
     assert.equal(stopResult.status, 0, stopResult.stderr || stopResult.stdout);
+    assert.ok(stopResult.stdout.includes('已停止本地代理'));
+    let proxyClosed = false;
+    for (let i = 0; i < 30; i += 1) {
+      try {
+        await fetch(`${proxyBase}/__hfut/status`, { signal: AbortSignal.timeout(500) });
+      } catch {
+        proxyClosed = true;
+        break;
+      }
+      await sleep(200);
+    }
+    assert.equal(proxyClosed, true, 'stop 后本地代理应已停止');
     let cdpClosed = false;
     for (let i = 0; i < 30; i += 1) {
       try {
@@ -463,6 +493,7 @@ async function main() {
     console.log('\n全部模拟端到端检查通过。');
   } finally {
     if (cli?.child && cli.child.exitCode === null) await stopCli(cli.child);
+    if (cli2?.child && cli2.child.exitCode === null) await stopCli(cli2.child);
     if (browser && connected) {
       try {
         const cdp = await browser.newBrowserCDPSession();
