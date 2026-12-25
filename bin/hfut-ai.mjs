@@ -75,7 +75,8 @@ function printHelp() {
   HFUT_AI_GATEWAY      覆盖学校网关地址（测试/自部署用）
 
 会话过期时：本地代理返回 401（type: webvpn_auth_required），同时自动切回/打开登录窗口；
-登录成功后窗口会自动关闭并恢复后台无窗口模式，下一次请求即可继续使用。`);
+登录成功后窗口会自动关闭并恢复后台无窗口模式，下一次请求即可继续使用；
+如果你手动关闭了登录窗口，自动弹出会暂停，重新点击登录或运行 hfut-ai open 才会再次打开。`);
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -216,7 +217,7 @@ async function cmdStart(args) {
   } else {
     console.log('尚未登录，正在打开学校登录窗口，请在浏览器窗口中正常登录（登录完成后窗口会自动关闭）…');
     session
-      .startLoginWatcher({ quiet: false, timeoutMs: 0 })
+      .startLoginWatcher({ quiet: false, timeoutMs: 0, manual: true })
       .catch((error) => console.error('登录流程出错：' + error.message));
   }
   console.log(

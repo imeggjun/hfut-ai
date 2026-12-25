@@ -174,6 +174,8 @@ export class WebVpnSession {
     this.loginFlowActive = false;
     this.loginTask = null;
     this.switching = false;
+    this.autoLoginPaused = false;
+    this._closingBrowsers = new WeakSet();
     this._keepVisibleAfterLogin = false;
     this._showPlatformAfterLogin = false;
     this.authState = { ok: false, username: null, checkedAt: 0 };
@@ -233,6 +235,8 @@ export class WebVpnSession {
     this._engineCreating = null;
     browser.on('disconnected', () => {
       if (this.browser !== browser) return;
+      const intentionalClose = this._closingBrowsers.has(browser);
+      const wasLoginFlow = this.loginFlowActive;
       this.browser = null;
       this.context = null;
       this.uiPage = null;
@@ -244,6 +248,7 @@ export class WebVpnSession {
       this.loginFlowActive = false;
       this.gatewayKey = null;
       this.gatewayIv = null;
+      if (!intentionalClose && wasLoginFlow) this.autoLoginPaused = true;
     });
     const contexts = browser.contexts();
     if (!contexts.length) throw new Error('Chrome 已启动，但没有可用的浏览器上下文');
@@ -521,6 +526,7 @@ export class WebVpnSession {
   noteAuthSuccess(username = this.authState.username) {
     this.authState = { ok: true, username: username || null, checkedAt: Date.now() };
     this.loginFlowActive = false;
+    this.autoLoginPaused = false;
   }
 
   _rememberGatewayKeys(data) {
@@ -554,6 +560,7 @@ export class WebVpnSession {
   }
 
   async openLoginWindow() {
+    this.autoLoginPaused = false;
     await this.ensureBrowser({ visible: true });
     const ui = await this.getUiPage({ create: true });
     const loginUrl = `${this.gateway}/login`;
@@ -607,11 +614,26 @@ export class WebVpnSession {
     let lastNotice = Date.now();
 
     while (true) {
+      if (this.autoLoginPaused) {
+        const error = new Error('登录窗口已关闭，已停止自动弹出。');
+        error.code = 'login_window_closed';
+        throw error;
+      }
+      if (!this.browser?.isConnected()) {
+        const error = new Error('登录窗口已关闭，已停止自动弹出。');
+        error.code = 'login_window_closed';
+        throw error;
+      }
       let state = null;
       try {
         state = await this.checkAuth({ markSuccess: !deferSuccess });
       } catch {
-        // 浏览器被关闭或断开：重新拉起并回到登录页。
+        if (this.autoLoginPaused) {
+          const error = new Error('登录窗口已关闭，已停止自动弹出。');
+          error.code = 'login_window_closed';
+          throw error;
+        }
+        // 浏览器异常断开：重新拉起并回到登录页。
         try {
           await this.openLoginWindow();
         } catch {}
@@ -692,12 +714,18 @@ export class WebVpnSession {
     throw error;
   }
 
-  startLoginWatcher({
+  async startLoginWatcher({
     navigateToTarget = false,
     quiet = false,
     timeoutMs = 0,
     keepVisible = false,
+    manual = false,
   } = {}) {
+    if (manual) {
+      if (this.loginTask) await this.loginTask.catch(() => {});
+      this.autoLoginPaused = false;
+    }
+    if (this.autoLoginPaused) return { ok: false, paused: true };
     if (keepVisible) this._keepVisibleAfterLogin = true;
     if (navigateToTarget) this._showPlatformAfterLogin = true;
     if (this.loginTask) return this.loginTask;
@@ -791,6 +819,7 @@ export class WebVpnSession {
       this._cdpPort = null;
       return false;
     }
+    this._closingBrowsers.add(browser);
     try {
       const cdp = await browser.newBrowserCDPSession();
       await cdp.send('Browser.close');

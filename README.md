@@ -85,6 +85,7 @@ node bin/hfut-ai.mjs usage --json
 
 - 以后直接打开 Magpie 用即可。平时由后台无窗口的 Chrome 进程维持登录态和本地代理，不会弹窗或常驻可见窗口；只有登录失效，或你主动点「打开 AI4S 平台」时才出现窗口。学校登录态保存在工具专用的 Chrome profile 里，不会动你平时用的 Chrome。
 - 登录过期时，请求会返回 `401`，同时自动弹出学校登录窗口；重新登录完成后窗口会自动关闭并回到后台无窗口模式，重试刚才的操作即可，不用重启 Magpie。已有 API Key 时重新登录会保留原 Key，不会被占位值覆盖。
+- 如果手动关掉登录窗口，自动弹出会暂停，不会被后台轮询反复拉起；之后在 Magpie 里点「① 登录 HFUT AI」/「切换登录窗口」，或运行 `node bin/hfut-ai.mjs open http://172.31.243.207` 才会再次打开。想彻底停掉后台代理和专用 Chrome，用 `node bin/hfut-ai.mjs stop`。
 - 没看到登录窗口：在 Dock 里找专用 Chrome 窗口，或再点一次「① 登录 HFUT AI」。
 - 提示缺少或无效 API Key：回到平台「API 与模型接入」创建或重新复制 Key，再点「② 填写 AI4S API Key」。
 - 平台提示额度或限流：以 AI4S 平台页面和学校通知为准。
@@ -143,7 +144,7 @@ curl -sS -X POST http://127.0.0.1:8787/v1/chat/completions \
 
 ```bash
 npm test          # URL 转换、额度报告、Magpie 插件钩子、代理同源校验、源码隐私检查
-npm run test:e2e  # 本地模拟网关端到端：真实可见登录窗口→登录后自动关闭→后台无窗口代理→SSE/gzip→重启复用→过期弹窗重登→主动打开平台→stop 清理→冷启动恢复
+npm run test:e2e  # 本地模拟网关端到端：真实可见登录窗口→登录后自动关闭→后台无窗口代理→SSE/gzip→重启复用→过期弹窗→手动关闭后暂停→显式重开并重登→主动打开平台→stop 清理→冷启动恢复
 ```
 
 端到端测试全部使用模拟网关和假凭据，不会访问真实 WebVPN。早期速度验证记录见 [BENCHMARK.md](./BENCHMARK.md)；2026-12-26 的模型小样本评测与详细结论见 [bench/REPORT.md](./bench/REPORT.md)（可用 `node bench/run.mjs` 复现，运行前需启动本地代理并设置 `HFUT_AI4S_API_KEY`）。

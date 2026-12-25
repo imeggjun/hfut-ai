@@ -320,7 +320,7 @@ async function main() {
     assert.equal(status0.loggedIn, false);
     assert.equal(status0.ok, true);
     assert.equal(Number.isInteger(status0.pid), true);
-    assert.equal(status0.version, '0.2.1');
+    assert.equal(status0.version, '0.2.2');
 
     const wrongOrigin = await fetch(`${proxyBase}/__hfut/status`, {
       headers: { origin: 'http://127.0.0.1:9999' },
@@ -482,9 +482,58 @@ async function main() {
     fresh = await connectFresh(portFile);
     browser = fresh.browser;
     devPort = fresh.port;
-    const visiblePort2 = fresh.port;
+    let visiblePort2 = fresh.port;
     context = browser.contexts()[0];
     console.log('[10] 会话过期：代理返回 401 并弹出可见登录窗口 ✓');
+
+    // 用户手动关闭登录窗口后，应停止等待并暂停自动弹窗，不能被轮询请求反复拉起。
+    const closeCdp = await browser.newBrowserCDPSession();
+    await closeCdp.send('Browser.close');
+    await waitFor(
+      async () => {
+        const status = await getStatus(proxyPort);
+        return status.loginPaused && !status.loginWindow && status.browserMode === 'stopped' ? status : null;
+      },
+      { timeout: 15000, label: '关闭登录窗口后暂停自动弹窗' }
+    );
+    await waitFor(async () => !(await portAlive(visiblePort2)), {
+      timeout: 10000,
+      label: '用户关闭后的登录窗口 CDP 端口关闭',
+    });
+    const pausedHits = mock.stats.loginHits;
+    for (let i = 0; i < 3; i += 1) {
+      const pausedRes = await fetch(`${proxyBase}/v1/models`);
+      assert.equal(pausedRes.status, 401);
+      const pausedBody = await pausedRes.json();
+      assert.equal(pausedBody.error.type, 'webvpn_auth_required');
+      assert.ok(pausedBody.error.message.includes('已暂停'));
+    }
+    await sleep(1200);
+    const pausedStatus = await getStatus(proxyPort);
+    assert.equal(pausedStatus.loginPaused, true);
+    assert.equal(pausedStatus.loginWindow, false);
+    assert.equal(pausedStatus.browserMode, 'stopped');
+    assert.equal(pausedStatus.windowVisible, false);
+    assert.equal(mock.stats.loginHits, pausedHits, '暂停后后续请求不应重新拉起登录窗口');
+    assert.equal(await portAlive(visiblePort2), false);
+    console.log('[10b] 关闭登录窗口后自动弹出暂停，后续 401 请求不会反复拉起窗口 ✓');
+
+    // 只有显式点击登录/切换登录窗口时才清理暂停状态并重新弹出。
+    const reopenRes = await fetch(`${proxyBase}/__hfut/open-login`, { method: 'POST' });
+    assert.equal(reopenRes.status, 200);
+    await waitFor(
+      async () => {
+        const status = await getStatus(proxyPort);
+        return status.browserMode === 'window' && status.loginWindow && !status.loginPaused ? status : null;
+      },
+      { timeout: 20000, label: '显式点击后重新打开登录窗口' }
+    );
+    fresh = await connectFresh(portFile);
+    browser = fresh.browser;
+    devPort = fresh.port;
+    visiblePort2 = fresh.port;
+    context = browser.contexts()[0];
+    console.log('[10c] 显式点击登录后重新弹出可见登录窗口 ✓');
 
     // 在重新出现的登录页上再次正常登录，下一次请求应恢复。
     const loginPage2 = await waitFor(

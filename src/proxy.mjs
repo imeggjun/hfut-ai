@@ -118,7 +118,7 @@ export function createLocalProxy({
   target,
   port,
   gateway = session.gateway,
-  version = '0.2.1',
+  version = '0.2.2',
   log = console.log,
   logRequests = (process.env.HFUT_AI_LOG ?? process.env.HFUT_WEBVPN_LOG) !== '0',
 } = {}) {
@@ -130,15 +130,24 @@ export function createLocalProxy({
     '/login',
   ]);
 
-  function triggerLogin({ keepVisible = false, showPlatform = false } = {}) {
-    session
+  function triggerLogin({ keepVisible = false, showPlatform = false, manual = false } = {}) {
+    if (!manual && session.autoLoginPaused) return null;
+    return session
       .startLoginWatcher({
         quiet: false,
         timeoutMs: 10 * 60 * 1000,
         keepVisible,
         navigateToTarget: showPlatform,
+        manual,
       })
       .catch((error) => log(`登录流程中断：${error.message}`));
+  }
+
+  function authRequiredMessage() {
+    if (session.autoLoginPaused) {
+      return '登录窗口已关闭，自动弹出已暂停。请在 Magpie 的 HFUT AI 插件中重新登录，或运行 hfut-ai open 重新打开登录窗口。';
+    }
+    return undefined;
   }
 
   function sendJson(res, status, body, extraHeaders = {}) {
@@ -236,6 +245,7 @@ export function createLocalProxy({
           pid: process.pid,
           loggedIn: Boolean(session.authState.ok),
           loginWindow: Boolean(session.loginFlowActive),
+          loginPaused: Boolean(session.autoLoginPaused),
           switching: Boolean(session.switching),
           browserMode,
           windowVisible: browserMode === 'window',
@@ -252,13 +262,13 @@ export function createLocalProxy({
       if (req.method !== 'POST') {
         return sendJson(res, 405, errorBody('仅支持 POST', 'webvpn_method_not_allowed'), corsHeaders);
       }
-      if (session.loginTask) {
+      if (session.loginTask && !session.autoLoginPaused) {
         session
           .getUiPage({ create: true })
           .then((page) => page?.bringToFront())
           .catch(() => {});
       } else {
-        triggerLogin({ keepVisible: false, showPlatform: false });
+        triggerLogin({ keepVisible: false, showPlatform: false, manual: true });
       }
       return sendJson(res, 200, { ok: true }, corsHeaders);
     }
@@ -274,7 +284,7 @@ export function createLocalProxy({
         state = { ok: false };
       }
       if (!state.ok) {
-        triggerLogin({ keepVisible: true, showPlatform: true });
+        triggerLogin({ keepVisible: true, showPlatform: true, manual: true });
         return sendJson(res, 200, { ok: true, loginRequired: true }, corsHeaders);
       }
       session
@@ -303,7 +313,7 @@ export function createLocalProxy({
     // 会话尚未登录：直接返回清楚的 401，并确保登录窗口被打开/切到前台。
     if (!session.authState.ok) {
       triggerLogin();
-      authRequired(res, corsHeaders);
+      authRequired(res, corsHeaders, authRequiredMessage());
       if (logRequests) {
         log(
           `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> 401 (等待登录)`
@@ -327,7 +337,7 @@ export function createLocalProxy({
         } catch {
           session.markAuthRequired();
           triggerLogin();
-          return authRequired(res, corsHeaders);
+          return authRequired(res, corsHeaders, authRequiredMessage());
         }
       } else {
         return sendJson(res, 400, errorBody(error.message, 'webvpn_bad_request'), corsHeaders);
@@ -415,7 +425,7 @@ export function createLocalProxy({
     if (result.kind === 'login') {
       session.markAuthRequired();
       triggerLogin();
-      if (!headSent) authRequired(res, corsHeaders);
+      if (!headSent) authRequired(res, corsHeaders, authRequiredMessage());
       else if (!res.writableEnded) res.end();
       logLine(401, '登录失效，已弹出登录窗口');
       return;

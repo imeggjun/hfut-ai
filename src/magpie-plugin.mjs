@@ -227,6 +227,7 @@ function createPlugin(options = {}, pluginInput = {}) {
       if (health) {
         failures = 0;
         if (health.loggedIn) return health;
+        if (health.loginPaused) return null;
       } else {
         failures += 1;
         if (failures === 5) {
@@ -391,7 +392,7 @@ function createPlugin(options = {}, pluginInput = {}) {
               async callback(_code, { signal } = {}) {
                 const state = await waitForLoggedIn(signal);
                 if (!state) {
-                  return { type: 'failed', error: '等待学校登录超时或已取消。请重新登录。' };
+                  return { type: 'failed', error: '登录窗口已关闭或等待超时，请重新登录。' };
                 }
                 return { type: 'success', key: preservedKey || PLACEHOLDER_KEY, accountId: ACCOUNT_ID };
               },
@@ -561,7 +562,7 @@ function createPlugin(options = {}, pluginInput = {}) {
               const info = await responseErrorInfo(response);
               if (info.type === 'webvpn_auth_required') {
                 const error = new Error(
-                  '学校登录已过期，已打开登录窗口；登录完成后窗口会自动关闭，重试即可。若窗口未出现，请在插件里重新登录。'
+                  '学校登录已过期，请在专用 Chrome 登录窗口完成登录，登录后窗口会自动关闭；若窗口未弹出，请在 Magpie 的 HFUT AI 插件中重新登录。'
                 );
                 error.signIn = 'expired';
                 throw error;
@@ -602,7 +603,7 @@ function createPlugin(options = {}, pluginInput = {}) {
           const info = await responseErrorInfo(response);
           const message =
             info.type === 'webvpn_auth_required'
-              ? '学校登录已过期，已打开登录窗口；登录完成后窗口会自动关闭，重试即可。若窗口未出现，请在 Magpie 的 HFUT AI 插件中重新登录。'
+              ? '学校登录已过期，请在专用 Chrome 登录窗口完成登录，登录后窗口会自动关闭；若窗口未弹出，请在 Magpie 的 HFUT AI 插件中重新登录。'
               : 'AI4S 平台未接受当前 API Key，请在 Magpie 中重新填写 AI4S API Key。';
           const error = new Error(message);
           error.signIn = 'expired';
