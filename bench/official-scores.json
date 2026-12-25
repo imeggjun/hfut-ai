@@ -1,0 +1,98 @@
+{
+  "fetchedAt": "2026-12-26",
+  "note": "官方分数抄录自厂商公开 Hugging Face 模型卡（或模型卡中引用的对比表）。不同厂商的评测设置（few-shot、reasoning effort、harness、是否带工具）不同，不能直接横向等同；GLM 系列官方主要公布 Agent/工具类基准，普通聊天 API 无法复现。",
+  "models": {
+    "DeepSeek-V4.1-Flash": {
+      "source": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash",
+      "card": "DeepSeek-V4.1-Flash（2026-09 发布；另有 1214 升级版，平台名称未标注版本）",
+      "instruct": {
+        "GPQA Diamond (Pass@1)": 90.9,
+        "HLE (Pass@1)": 36.8,
+        "HLE w/ tools (Pass@1)": 63.9,
+        "Codeforces (Rating)": 3471,
+        "MathArena Apex (Pass@1)": 65.6,
+        "Terminal-Bench 2.1 (Pass@1)": 90.6,
+        "Terminal-Bench 3.0 (Pass@1)": 30.0,
+        "Terminal-Bench 4.0 (Pass@1)": 31.2,
+        "DeepSWE v1.1 (Resolved)": 74.2,
+        "ProgramBench (Almost@1)": 20.3,
+        "NL2Repo-Bench (Score)": 64.0,
+        "CyberGym (Pass@1)": 88.1,
+        "SEC-Bench Pro (Pass@1)": 62.8,
+        "AutomationBench (Pass@1)": 54.8,
+        "Agent's Last Exam (Pass@1)": 31.8
+      },
+      "base": {
+        "MMLU-Pro (EM, 5-shot)": 74.1,
+        "C-Eval (EM, 5-shot)": 92.1,
+        "AGIEval (EM, 3–5-shot)": 83.4,
+        "SuperGPQA (EM, 5-shot)": 53.1,
+        "BBH (EM, 3-shot)": 86.1,
+        "DROP (F1, 1-shot)": 87.9,
+        "HumanEval (Pass@1, 0-shot)": 79.4,
+        "GSM8K (EM, 8-shot)": 93.0,
+        "MATH (EM, 4-shot)": 61.1,
+        "LongBench-V2 (EM, 1-shot)": 45.2
+      },
+      "settings": "Instruct 结果使用最大 reasoning effort（reasoning_effort=100），temperature=1.0, top_p=0.95；代码/Agent 类使用各自 harness 与 1M 上下文。"
+    },
+    "GLM-5.3": {
+      "source": "https://huggingface.co/zai-org/GLM-5.3",
+      "card": "GLM-5.3（文本模型，官方卡仅列 Agent/工具类基准）",
+      "official": {
+        "Terminal Bench 2.1": 88.2,
+        "Terminal Bench 3.0": 28.3,
+        "DeepSWE v1.1": 66.9,
+        "NL2Repo": 58.0,
+        "ProgramBench (Almost Solved)": 19.0,
+        "FrontierSWE": 78.1,
+        "SWE-Marathon v1.1": 42.5,
+        "PostTrainBench": 39.8,
+        "CyberGym": 84.5,
+        "ExploitBench": 54.4,
+        "Toolathlon Verified": 73.0,
+        "AutomationBench v1.0.6": 48.2,
+        "Agents' Last Exam (ALE-CLI)": 28.5,
+        "HLE w/ Tools": 62.5,
+        "GDPval-AA v2": 1769
+      },
+      "citedByDeepSeekCard": {
+        "GPQA Diamond (Pass@1)": 88.1,
+        "HLE (Pass@1)": 42.0
+      },
+      "settings": "官方卡未给出 GPQA/HLE 等静态基准；上表 GPQA=88.1、HLE=42.0 来自 DeepSeek-V4.1-Flash 官方对比表，属于二次引用。官方说明推理档位默认 max，benchmark 复现应保持默认。"
+    },
+    "GLM-5.3-Flash": {
+      "source": "https://huggingface.co/zai-org/GLM-5.3-Flash",
+      "card": "GLM-5.3-Flash（320B 总参 / 18B 激活，原生多模态；官方卡基准图为 resources/bench_53.png）",
+      "official": {
+        "Terminal Bench 2.1": 84.3,
+        "DeepSWE v1.1": 63.4,
+        "Agents' Last Exam": 26.3,
+        "AutomationBench": 48.8,
+        "HLE w/ Tools": 55.3,
+        "GDPval-AA v2": 1773
+      },
+      "settings": "官方仅公布上述 6 项（均为 Agent/工具类），未公布 GPQA、MMLU-Pro、HumanEval、MATH 等静态基准。"
+    },
+    "Qwen3.8-Flash": {
+      "source": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+      "card": "Qwen3.8-Flash-Next（125B 总参 / 6B 激活，2026-08-24；HFUT 平台名为 Qwen3.8-Flash，未标注 Next，对应关系未验证）",
+      "official": {
+        "IFBench": 81.3,
+        "GPQA Diamond": 91.7,
+        "HLE": 35.9,
+        "LiveCodeBench v6": 91.9,
+        "DeepSWE 1.1": 58.7,
+        "SWE-bench Pro": 62.5,
+        "SWE-bench Multilingual": 81.0,
+        "NL2Repo-Bench": 48.1,
+        "CoWorkBench": 73.9,
+        "JobBench": 55.7,
+        "Agents' Last Exam (Pass@1 / Score)": "24.3 / 51.2",
+        "Toolathlon Verified (Pass@1)": 73.5
+      },
+      "settings": "官方卡未逐一注明 GPQA/HLE 的采样参数；代码与 Agent 类使用 Claude Code / mini-SWE-agent harness。平台若为不同快照，分数可能不同。"
+    }
+  }
+}

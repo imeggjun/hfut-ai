@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    width: 1200px; height: 780px; background: #f3f5fa; color: #0f172a;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Helvetica Neue", sans-serif;
+  }
+  .wrap { width: 1200px; height: 780px; padding: 32px 38px 26px; display: flex; flex-direction: column; gap: 16px; }
+  header { display: flex; align-items: flex-end; justify-content: space-between; }
+  h1 { margin: 0; font-size: 30px; letter-spacing: -0.4px; font-weight: 800; }
+  .sub { margin-top: 6px; color: #64748b; font-size: 14px; }
+  .date { background: #0f172a; color: #fff; border-radius: 999px; padding: 7px 14px; font-size: 13px; font-weight: 600; white-space: nowrap; }
+  .main { display: grid; grid-template-columns: 1.16fr 1fr; gap: 16px; flex: 1; min-height: 0; }
+  .col { display: flex; flex-direction: column; gap: 16px; min-height: 0; }
+  .card { background: #fff; border: 1px solid #e6ebf3; border-radius: 18px; padding: 20px 22px; box-shadow: 0 8px 24px rgba(15,23,42,.05); }
+  .card-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+  .card-title h2 { margin: 0; font-size: 17px; font-weight: 800; }
+  .pill { font-size: 12px; color: #475569; background: #eef2f8; border-radius: 999px; padding: 4px 10px; font-weight: 600; }
+  .hint { color: #64748b; font-size: 12.5px; margin: 4px 0 14px; line-height: 1.5; }
+  .acc-card { display: flex; flex-direction: column; }
+  .row { display: grid; grid-template-columns: 152px 1fr 72px; align-items: center; gap: 12px; margin-top: 13px; }
+  .model { font-size: 13.5px; font-weight: 700; white-space: nowrap; }
+  .track { height: 20px; background: #eef2f8; border-radius: 7px; overflow: hidden; position: relative; }
+  .bar { height: 100%; border-radius: 7px; }
+  .val { text-align: right; font-weight: 800; font-size: 17px; font-variant-numeric: tabular-nums; }
+  .subval { grid-column: 2 / 4; margin-top: -8px; color: #64748b; font-size: 11.5px; display: flex; justify-content: space-between; }
+  .note { margin-top: auto; padding-top: 14px; border-top: 1px dashed #e2e8f0; color: #64748b; font-size: 12px; line-height: 1.65; }
+  .note b { color: #334155; }
+  .speed-row { display: grid; grid-template-columns: 152px 1fr 74px; gap: 12px; align-items: center; margin-top: 11px; }
+  .strack { height: 14px; background: #eef2f8; border-radius: 999px; overflow: hidden; }
+  .sbar { height: 100%; border-radius: 999px; background: #38bdf8; }
+  .sval { text-align: right; font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; color: #334155; }
+  .pick { display: flex; gap: 10px; margin-top: 11px; font-size: 12.8px; line-height: 1.5; color: #334155; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; margin-top: 5px; flex: none; }
+  .pick b { color: #0f172a; }
+  .takeaway { background: #0f172a; color: #e2e8f0; border-radius: 16px; padding: 15px 20px; display: flex; gap: 18px; align-items: center; }
+  .takeaway .tag { flex: none; background: #38bdf8; color: #082f49; font-weight: 800; font-size: 12.5px; border-radius: 8px; padding: 6px 10px; }
+  .takeaway .txt { font-size: 12.8px; line-height: 1.6; }
+  .takeaway b { color: #fff; }
+  footer { display: flex; justify-content: space-between; color: #7c8799; font-size: 11.5px; padding: 0 2px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>HFUT AI 四模型小样本实测</h1>
+      <div class="sub">36 题 × 4 模型 · 约 35 万 token · 非流式评分 + 流式速度探针 · 本地代理实测</div>
+    </div>
+    <div class="date">2026-12-26</div>
+  </header>
+
+  <div class="main">
+    <div class="card acc-card">
+      <div class="card-title">
+        <h2>能力得分</h2>
+        <span class="pill">审计后 34 道有效题</span>
+      </div>
+      <div class="hint">已剔除 2 道标签存疑题；四模型均完成 C-Eval / MATH / IF-lite，基础能力都很稳。</div>
+
+      <div class="row">
+        <div class="model">DeepSeek-V4.1-Flash</div>
+        <div class="track"><div class="bar" style="width:100%;background:#2f6df6"></div></div>
+        <div class="val" style="color:#2f6df6">100%</div>
+        <div class="subval"><span>34 / 34</span><span>主轮 33/36 · 最快</span></div>
+      </div>
+      <div class="row">
+        <div class="model">GLM-5.3-Flash</div>
+        <div class="track"><div class="bar" style="width:88.2%;background:#16a34a"></div></div>
+        <div class="val" style="color:#16a34a">88.2%</div>
+        <div class="subval"><span>30 / 34</span><span style="color:#b45309">主轮 30/36 · 3 题默认档截断</span></div>
+      </div>
+      <div class="row">
+        <div class="model">Qwen3.8-Flash</div>
+        <div class="track"><div class="bar" style="width:85.3%;background:#8b5cf6"></div></div>
+        <div class="val" style="color:#8b5cf6">85.3%</div>
+        <div class="subval"><span>29 / 34</span><span style="color:#b45309">主轮 29/36 · 3 题 GPQA 超时</span></div>
+      </div>
+      <div class="row">
+        <div class="model">GLM-5.3</div>
+        <div class="track"><div class="bar" style="width:82.4%;background:#f59e0b"></div></div>
+        <div class="val" style="color:#d97706">82.4%</div>
+        <div class="subval"><span>28 / 34</span><span style="color:#b45309">主轮 27/36 · 默认 max 档 5 题仍截断</span></div>
+      </div>
+
+      <div class="note">
+        <b>怎么读：</b>「已作答正确率」更接近实际体验——DeepSeek 100%、GLM-5.3-Flash 96.8%、
+        GLM-5.3 96.6%、Qwen 93.5%。<br>
+        <b>小样本提醒：</b>一共 34 道有效题，单题约 2.9 个百分点；GPQA 有效仅 7 题，仅作方向参考。
+      </div>
+    </div>
+
+    <div class="col">
+      <div class="card" style="flex:1">
+        <div class="card-title">
+          <h2>响应速度</h2>
+          <span class="pill">首字延迟 · 流式 1+1 探针</span>
+        </div>
+        <div class="hint" style="margin-bottom:6px">串行 1 次热身 + 3 次正式测的中位数；越短越快。</div>
+        <div class="speed-row">
+          <div class="model">DeepSeek-V4.1-Flash</div>
+          <div class="strack"><div class="sbar" style="width:17%;background:#2f6df6"></div></div>
+          <div class="sval">0.25 s</div>
+        </div>
+        <div class="speed-row">
+          <div class="model">GLM-5.3</div>
+          <div class="strack"><div class="sbar" style="width:42%;background:#f59e0b"></div></div>
+          <div class="sval">0.60 s</div>
+        </div>
+        <div class="speed-row">
+          <div class="model">GLM-5.3-Flash</div>
+          <div class="strack"><div class="sbar" style="width:75%;background:#16a34a"></div></div>
+          <div class="sval">1.07 s</div>
+        </div>
+        <div class="speed-row">
+          <div class="model">Qwen3.8-Flash</div>
+          <div class="strack"><div class="sbar" style="width:100%;background:#8b5cf6"></div></div>
+          <div class="sval">1.43 s*</div>
+        </div>
+        <div style="margin-top:10px;color:#94a3b8;font-size:11.5px;line-height:1.5">* Qwen 3 次正式测中 2 次 240s 超时，中位仅基于 1 次成功；短问答快，但长难题稳定性需留意。</div>
+      </div>
+
+      <div class="card" style="flex:1">
+        <div class="card-title">
+          <h2>怎么选</h2>
+          <span class="pill">日常使用建议</span>
+        </div>
+        <div class="pick"><span class="dot" style="background:#2f6df6"></span><div><b>综合首选 DeepSeek-V4.1-Flash：</b>有效题全对、速度最快，关键任务可放宽到 16k 输出。</div></div>
+        <div class="pick"><span class="dot" style="background:#16a34a"></span><div><b>GLM-5.3-Flash：</b>加 <b>reasoning_effort=low</b> 更实用（GPQA 6/7，8 题仅 3.4k token）。</div></div>
+        <div class="pick"><span class="dot" style="background:#f59e0b"></span><div><b>GLM-5.3：</b>默认 max 档思考极长、难题易截断；建议显式用 low 档。</div></div>
+        <div class="pick"><span class="dot" style="background:#8b5cf6"></span><div><b>Qwen3.8-Flash：</b>短问答快且准；长难题需加超时与重试。</div></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="takeaway">
+    <div class="tag">官方分数怎么看</div>
+    <div class="txt">
+      官方卡主力是 <b>Agent / 工具类基准</b>（Terminal-Bench、DeepSWE、HLE w/ tools 等），需要官方 harness、工具与 128K–1M 上下文，普通聊天 API 无法直接用少量 token 复现。
+      GPQA 方向上与官方一致：DeepSeek 官方 <b>90.9</b>、Qwen3.8-Flash-Next <b>91.7</b>、GLM-5.3 <b>88.1</b>（二次引用）；GLM 的落差主要来自默认档思考截断。
+    </div>
+  </div>
+
+  <footer>
+    <span>数据：bench/results-2026-12-26.json · 复测：retry-deepseek / retry-glm53 / glm-low-gpqa</span>
+    <span>完整报告与复现方法：bench/REPORT.md</span>
+  </footer>
+</div>
+</body>
+</html>

@@ -62,16 +62,24 @@ node bin/hfut-ai.mjs usage --json
 
 如果本地代理还没启动，额度卡片会提示先使用任一模型，或点击卡片上的「打开 AI4S 平台」。用量数据只读，HFUT AI 不会修改、重置、绕过或放大学校额度；平台接口变更或字段缺失时会明确显示不可用，不会猜测数字。平台当前返回的 `balance` 与 `compute_credit_balance` 是计算额度字段，并不是现金余额；HFUT AI 只展示真正影响模型调用的 Token 限额。
 
-## 速度参考
+## 模型实测结论（2026-12-26）
 
-2026-12-25 晚间通过本地代理直接请求各测 3 次（小样本，仅供参考；平台恢复登录后可在 Magpie 内按模型复测）：
+![HFUT AI 四模型小样本实测总结](./assets/benchmark-summary.png)
 
-- `Qwen3.8-Flash`：最快最稳，首字约 0.7 秒，约 1 秒完成。
-- `DeepSeek-V4.1-Flash`：回答简洁，通常 1–3 秒完成，偶有首字波动。
-- `GLM-5.3-Flash`：首字约 1.5 秒，完整回答约 2–3.5 秒。
-- `GLM-5.3`：思考过程较长，简单问题也要约 6–13 秒，更适合不赶时间的复杂任务。
+通过本地代理实测 4 个模型、共 36 题（GPQA-Diamond、MMLU-Pro、C-Eval、MATH-500、HumanEval 抽样 + 4 个自建指令遵循检查），总消耗约 35 万 token。剔除 2 道标签存疑题后，34 道有效题的结果如下（「主轮」为每模型 `max_tokens=8192` 的原始分）：
 
-测试问题、完整数据和口径见 [BENCHMARK.md](./BENCHMARK.md)。实际速度会受网络和平台负载影响。
+| 模型 | 有效题得分（34 题） | 主轮原始（36 题） | 首字延迟中位 | 一句话结论 |
+| --- | ---: | ---: | ---: | --- |
+| `DeepSeek-V4.1-Flash` | **34/34（100%）** | 33/36 | **0.25 s** | 综合首选：全对、最快；关键任务可放宽到 16k 输出 |
+| `GLM-5.3-Flash` | **30/34（88.2%）** | 30/36 | 1.07 s | 默认 max 档 3 道难题截断；加 `reasoning_effort=low` 更实用（GPQA 6/7） |
+| `Qwen3.8-Flash` | **29/34（85.3%）** | 29/36 | 1.43 s* | 短问答快且准；3 道 GPQA 240s 超时，长难题需加超时重试 |
+| `GLM-5.3` | **28/34（82.4%）** | 27/36 | 0.60 s | 默认 max 档思考极长，5 题到 16k 仍截断；建议显式用 low 档（GPQA 5/7） |
+
+- **已作答正确率**：DeepSeek 100%、GLM-5.3-Flash 96.8%、GLM-5.3 96.6%、Qwen 93.5%——能正常答完的题基本都是对的，差距主要来自**思考长度、截断和超时**。
+- **官方分数怎么看**：官方模型卡主要公布 Agent / 工具类基准（Terminal-Bench、DeepSWE、HLE w/ tools、GDPval 等），需要官方 harness、工具与 128K–1M 上下文，普通聊天 API 无法直接复现；GPQA Diamond 方向上与官方一致（DeepSeek 官方 90.9、Qwen3.8-Flash-Next 91.7、GLM-5.3 88.1 为二次引用）。本次样本量小（GPQA 有效仅 7 题），仅作方向参考。
+- \*Qwen 的流式速度探针 3 次正式测中 2 次 240s 超时，首字中位仅基于 1 次成功；速度会受网络与平台负载影响。
+
+完整测试方案、数据集、逐题结果、复测记录与项目 Review 详见 **[bench/REPORT.md](./bench/REPORT.md)**；脚本与原始数据在 [`bench/`](./bench/)。
 
 ## 日常使用
 
@@ -138,7 +146,7 @@ npm test          # URL 转换、额度报告、Magpie 插件钩子、代理同�
 npm run test:e2e  # 本地模拟网关端到端：真实可见登录窗口→登录后自动关闭→后台无窗口代理→SSE/gzip→重启复用→过期弹窗重登→主动打开平台→stop 清理→冷启动恢复
 ```
 
-端到端测试全部使用模拟网关和假凭据，不会访问真实 WebVPN。真实环境的验证记录见 [BENCHMARK.md](./BENCHMARK.md)。
+端到端测试全部使用模拟网关和假凭据，不会访问真实 WebVPN。早期速度验证记录见 [BENCHMARK.md](./BENCHMARK.md)；2026-12-26 的模型小样本评测与详细结论见 [bench/REPORT.md](./bench/REPORT.md)（可用 `node bench/run.mjs` 复现，运行前需启动本地代理并设置 `HFUT_AI4S_API_KEY`）。
 
 ## 目录结构
 
@@ -150,6 +158,8 @@ src/proxy.mjs            仅 127.0.0.1 的本地反向代理与登录提示页
 src/platform.mjs         平台额度、用量与分模型统计的解析和展示
 src/magpie-plugin.mjs    Magpie / OpenCode 供应商插件入口
 assets/hfut-logo.png     学校官网公开的校徽图片（插件图标）
+assets/benchmark-summary.png  README 模型实测总结图
+bench/                   小样本评测：数据集、运行脚本、原始结果与详细报告
 test/                    单元测试与模拟端到端测试
 ```
 
