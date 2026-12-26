@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chromium } from 'playwright-core';
 import { DEFAULT_TARGET, gatewayBase, toWebvpnUrl, normalizeInputUrl } from './wengine.mjs';
 
@@ -183,44 +183,112 @@ export class WebVpnSession {
     this.gatewayIv = null;
   }
 
-  async tryConnectExisting({ timeout = 5000 } = {}) {
-    const portFile = path.join(this.profileDir, 'DevToolsActivePort');
-    if (!fs.existsSync(portFile)) return false;
-    let port;
+  _findChromePids() {
     try {
-      port = Number(fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0]);
+      const result = spawnSync('/bin/ps', ['-axo', 'pid=,command='], {
+        encoding: 'utf8',
+        timeout: 2000,
+      });
+      if (result.status !== 0 || !result.stdout) return [];
+      const marker = `--user-data-dir=${this.profileDir}`;
+      const pids = [];
+      for (const line of result.stdout.split('\n')) {
+        const match = line.trim().match(/^(\d+)\s+(.*)$/);
+        if (!match) continue;
+        const pid = Number(match[1]);
+        const command = match[2];
+        if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
+        if (!command.includes(marker)) continue;
+        if (command.includes('--type=')) continue;
+        if (!command.includes('--remote-debugging-port=')) continue;
+        if (!/Google Chrome|Chromium/i.test(command)) continue;
+        pids.push(pid);
+      }
+      return pids;
     } catch {
-      return false;
+      return [];
     }
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+
+  _discoverCdpPorts() {
+    const ports = [];
+    const portFile = path.join(this.profileDir, 'DevToolsActivePort');
     try {
-      const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout });
-      if (!browser.isConnected()) return false;
-      let actualHeadless = null;
+      const port = Number(fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0]);
+      if (Number.isInteger(port) && port > 0 && port < 65536) ports.push(port);
+    } catch {}
+    for (const pid of this._findChromePids()) {
       try {
-        const cdp = await browser.newBrowserCDPSession();
-        const info = await cdp.send('Browser.getVersion');
-        await cdp.detach().catch(() => {});
-        if (typeof info?.userAgent === 'string') {
-          actualHeadless = /HeadlessChrome/i.test(info.userAgent);
+        const result = spawnSync(
+          '/usr/sbin/lsof',
+          ['-nP', '-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN', '-Fn'],
+          { encoding: 'utf8', timeout: 2000 }
+        );
+        if (!result.stdout) continue;
+        for (const line of result.stdout.split('\n')) {
+          if (!line.startsWith('n')) continue;
+          const address = line.slice(1);
+          const separator = address.lastIndexOf(':');
+          if (separator < 0) continue;
+          const port = Number(address.slice(separator + 1));
+          if (Number.isInteger(port) && port > 0 && port < 65536 && !ports.includes(port)) ports.push(port);
         }
       } catch {}
-      this._attachBrowser(browser);
-      this._cdpPort = port;
-      if (actualHeadless !== null) {
-        this.headless = actualHeadless;
-      } else {
-        try {
-          const mode = JSON.parse(fs.readFileSync(this.modeFile, 'utf8'));
-          if (mode && typeof mode.headless === 'boolean') this.headless = mode.headless;
-        } catch {
-          this.headless = true;
-        }
-      }
-      return true;
-    } catch {
-      return false;
     }
+    return ports;
+  }
+
+  async _terminateStaleChromes() {
+    const pids = this._findChromePids();
+    if (!pids.length) return;
+    for (const pid of pids) {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {}
+    }
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && this._findChromePids().length) await sleep(100);
+    for (const pid of this._findChromePids()) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {}
+    }
+  }
+
+  async tryConnectExisting({ timeout = 5000 } = {}) {
+    const ports = this._discoverCdpPorts();
+    if (!ports.length) return false;
+    for (const port of ports) {
+      try {
+        const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout });
+        if (!browser.isConnected()) continue;
+        let actualHeadless = null;
+        try {
+          const cdp = await browser.newBrowserCDPSession();
+          const info = await cdp.send('Browser.getVersion');
+          await cdp.detach().catch(() => {});
+          if (typeof info?.userAgent === 'string') {
+            actualHeadless = /HeadlessChrome/i.test(info.userAgent);
+          }
+        } catch {}
+        this._attachBrowser(browser);
+        this._cdpPort = port;
+        if (actualHeadless !== null) {
+          this.headless = actualHeadless;
+        } else {
+          try {
+            const mode = JSON.parse(fs.readFileSync(this.modeFile, 'utf8'));
+            if (mode && typeof mode.headless === 'boolean') this.headless = mode.headless;
+          } catch {
+            this.headless = true;
+          }
+        }
+        return true;
+      } catch {
+        continue;
+      }
+    }
+    return false;
   }
 
   async isRunning() {
@@ -329,6 +397,7 @@ export class WebVpnSession {
     const headless = this.forceHeadless || !visible;
     this.headless = headless;
     fs.mkdirSync(this.profileDir, { recursive: true });
+    await this._terminateStaleChromes();
     const portFile = path.join(this.profileDir, 'DevToolsActivePort');
     try {
       fs.rmSync(portFile, { force: true });

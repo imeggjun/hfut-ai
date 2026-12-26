@@ -83,14 +83,16 @@ function helperHtml() {
   <p>HFUT AI 已经打开了专用的 Chrome 登录窗口，请在<b>那个窗口</b>里使用学校统一身份认证正常登录。</p>
   <p class="hint">本工具不会读取密码、不会自动填表，也不会读取你日常 Chrome 的 Cookie；登录态只保存在工具自己的 Chrome profile 中。</p>
   <p class="hint">登录完成后这个登录窗口会自动关闭，本地代理继续在后台无窗口运行。若需要创建 API Key，请在 Magpie 里点「打开 AI4S 平台」临时打开平台窗口。</p>
-  <p><button id="open">切回登录窗口</button></p>
+  <p><button id="open">打开 / 切回登录窗口</button></p>
   <div id="status" class="status">正在检查登录状态…</div>
 </main>
 <script>
 const statusEl = document.getElementById('status');
-document.getElementById('open').addEventListener('click', async () => {
+async function openLogin() {
   try { await fetch('/__hfut/open-login', { method: 'POST' }); } catch {}
-});
+}
+document.getElementById('open').addEventListener('click', openLogin);
+openLogin();
 async function poll() {
   try {
     const res = await fetch('/__hfut/status', { cache: 'no-store' });
@@ -99,7 +101,9 @@ async function poll() {
       statusEl.textContent = '✓ 已登录 HFUT AI，可以关闭此页并回到应用继续使用。';
       statusEl.classList.add('ok');
     } else {
-      statusEl.textContent = '等待在专用 Chrome 窗口中完成登录…';
+      statusEl.textContent = data.loginWindow
+        ? '等待在专用 Chrome 窗口中完成登录…'
+        : '尚未打开登录窗口，请点击上方按钮重试。';
       statusEl.classList.remove('ok');
     }
   } catch {
@@ -118,7 +122,7 @@ export function createLocalProxy({
   target,
   port,
   gateway = session.gateway,
-  version = '0.2.2',
+  version = '0.2.3',
   log = console.log,
   logRequests = (process.env.HFUT_AI_LOG ?? process.env.HFUT_WEBVPN_LOG) !== '0',
 } = {}) {

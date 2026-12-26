@@ -320,7 +320,7 @@ async function main() {
     assert.equal(status0.loggedIn, false);
     assert.equal(status0.ok, true);
     assert.equal(Number.isInteger(status0.pid), true);
-    assert.equal(status0.version, '0.2.2');
+    assert.equal(status0.version, '0.2.3');
 
     const wrongOrigin = await fetch(`${proxyBase}/__hfut/status`, {
       headers: { origin: 'http://127.0.0.1:9999' },
@@ -448,6 +448,7 @@ async function main() {
     // 停止代理进程，Chrome 保持运行；重新启动应直接复用会话。
     await stopCli(cli.child);
     await sleep(300);
+    fs.rmSync(portFile, { force: true });
     const loginHitsBeforeRestart = mock.stats.loginHits;
     cli2 = startCli({ gatewayUrl, dataDir, proxyPort, label: 'second' });
     const statusRestart = await waitFor(
