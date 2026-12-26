@@ -1,5 +1,6 @@
 // 端到端验证：用本地模拟网关走完整流程（新 profile 登录 → 代理 → 重启复用 → 会话过期重新弹窗）。
 // 只使用模拟账号和模拟网关，不访问真实 WebVPN，不涉及任何真实凭据。
+import plugin from '../src/magpie-plugin.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -164,6 +165,18 @@ function createMockGateway() {
         return;
       }
 
+      if (upstreamPath === '/v1/chat/completions' && req.method === 'POST') {
+        const { model } = JSON.parse((await readBody(req)).toString());
+        if (req.headers.authorization !== 'Bearer local-test-key' || req.headers['x-api-key']) {
+          res.writeHead(401);
+          res.end('{}');
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ model, choices: [{ message: { content: 'ok' } }] }));
+        return;
+      }
+
       if (upstreamPath === '/v1/echo' && req.method === 'POST') {
         const body = (await readBody(req)).toString('utf8');
         res.writeHead(201, { 'content-type': 'application/json; charset=utf-8' });
@@ -320,7 +333,7 @@ async function main() {
     assert.equal(status0.loggedIn, false);
     assert.equal(status0.ok, true);
     assert.equal(Number.isInteger(status0.pid), true);
-    assert.equal(status0.version, '0.2.5');
+    assert.equal(status0.version, '0.3.0');
 
     const wrongOrigin = await fetch(`${proxyBase}/__hfut/status`, {
       headers: { origin: 'http://127.0.0.1:9999' },
@@ -401,6 +414,24 @@ async function main() {
     console.log(`[5] GET /v1/models -> 200，模型：${ids.join(', ')} ✓`);
 
     const echoBody = JSON.stringify({ hello: 'world', n: 42 });
+    const hooks = await plugin.server({}, { port: proxyPort, target: TARGET });
+    const result = await hooks.auth.methods[0].authorize({ apiKey: 'local-test-key' });
+    assert.equal(result.type, 'success');
+    const loader = await hooks.auth.loader(async () => ({ type: 'api', key: result.key }));
+    const config = {};
+    await hooks.config(config);
+    const names = Object.keys(config.provider['hfut-ai'].models);
+    assert.equal(names.length, 4);
+    await Promise.all(names.map(async model => {
+      const response = await loader.fetch(proxyBase + '/v1/chat/completions', {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'old' },
+        body: JSON.stringify({ model, messages: [{ role: 'user', content: 'test' }] }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).model, model);
+    }));
+    console.log('[5b] 插件 → 代理 → Chrome → 模拟平台四路并发，逐一核对凭据和模型 ✓');
+
     const echoRes = await fetch(`${proxyBase}/v1/echo?foo=bar`, {
       method: 'POST',
       headers: {

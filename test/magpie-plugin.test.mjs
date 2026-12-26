@@ -30,7 +30,7 @@ function createMockProxy() {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname === '/__hfut/status') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, loggedIn: state.loggedIn, loginWindow: !state.loggedIn }));
+      res.end(JSON.stringify({ ok: true, port: server.address().port, version: state.version || "0.3.0", target: state.target || "http://172.31.243.207/", loggedIn: state.loggedIn, loginWindow: !state.loggedIn }));
       return;
     }
     if (url.pathname === '/__hfut/open-login' && req.method === 'POST') {
@@ -63,6 +63,10 @@ function createMockProxy() {
         res.end(JSON.stringify({ error: { type: 'Unauthorized', message: 'invalid api key' } }));
         return;
       }
+      if (state.invalidBody) {
+        res.end(state.invalidBody);
+        return;
+      }
       if (state.failModelsOnce) {
         state.failModelsOnce = false;
         res.writeHead(401, { 'content-type': 'application/json' });
@@ -76,7 +80,7 @@ function createMockProxy() {
           data: [
             { id: 'DeepSeek-V4.1-Flash', object: 'model' },
             { id: 'GLM-5.3', object: 'model' },
-            { id: 'Mock-New-Model', object: 'model', name: 'Mock New Model', context_length: 65536 },
+            { id: 'Mock-New-Model', object: 'model', name: state.includeSecretAsModel ? TEST_API_KEY : 'Mock New Model', context_length: 65536 },
             ...(state.includeSecretAsModel
               ? [{ id: TEST_API_KEY, object: 'model', name: TEST_API_KEY }]
               : []),
@@ -215,12 +219,17 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
 
     const requestsBeforeRetry = mock.state.modelRequests;
     mock.state.failModelsOnce = true;
-    const retriedModels = await hooks.provider.models(
-      magpieProvider,
-      { auth: { type: 'api', key: TEST_API_KEY } }
-    );
-    assert.ok(retriedModels['DeepSeek-V4.1-Flash']);
-    assert.equal(mock.state.modelRequests, requestsBeforeRetry + 2, '模型接口瞬时 401 应自动重试一次');
+    const refresh = (key = TEST_API_KEY) => hooks.provider.models(magpieProvider, { auth: { type: 'api', key } });
+    await assert.rejects(refresh(), /API Key/);
+    assert.equal(mock.state.modelRequests, requestsBeforeRetry + 1, '不重复请求已拒绝的凭据');
+    await Promise.all([refresh(), refresh(), refresh(), refresh(TEST_BAD_KEY)]);
+    assert.equal(mock.state.modelRequests, requestsBeforeRetry + 3, '仅同密钥合并请求');
+    mock.state.target = 'http://example.org/';
+    await assert.rejects(refresh(), /不匹配/);
+    mock.state.target = null;
+    mock.state.version = '0.1.0';
+    await assert.rejects(refresh(), /版本不匹配/);
+    mock.state.version = null;
 
     mock.state.includeSecretAsModel = true;
     const filteredModels = await hooks.provider.models(
@@ -249,7 +258,7 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
     mock.state.unauthorized = true;
     await assert.rejects(
       () => hooks.provider.models(magpieProvider, { auth: { type: 'api', key: TEST_API_KEY } }),
-      (error) => error.signIn === 'expired'
+      (error) => error.school === true
     );
     mock.state.unauthorized = false;
 
@@ -268,48 +277,40 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
     assert.ok(forwardedJson.data.some((model) => model.id === 'DeepSeek-V4.1-Flash'));
     assert.equal(mock.state.lastAuthorization, `Bearer ${TEST_API_KEY}`);
 
-    const placeholderLoader = await hooks.auth.loader(async () => ({
-      type: 'api',
-      key: PLACEHOLDER_KEY,
-    }));
-    const placeholderRes = await placeholderLoader.fetch(`${base}/v1/models`);
-    assert.equal(placeholderRes.status, 200);
-    assert.equal(mock.state.lastAuthorization, null, '占位标记不能当作 API Key 发到平台');
+    let currentKey = PLACEHOLDER_KEY;
+    const dynamic = await hooks.auth.loader(async () => ({ type: 'api', key: currentKey }));
+    const before = mock.state.modelRequests;
+    await Promise.all(Array.from({ length: 4 }, () =>
+      assert.rejects(() => dynamic.fetch(`${base}/v1/models`), /填写 AI4S API Key/)
+    ));
+    assert.equal(mock.state.modelRequests, before);
+    currentKey = TEST_API_KEY;
+    await dynamic.fetch(new Request(`${base}/v1/models`));
+    assert.equal(mock.state.lastAuthorization, `Bearer ${TEST_API_KEY}`);
+    currentKey = '  ';
+    await assert.rejects(() => dynamic.fetch(`${base}/v1/models`), /填写 AI4S/);
+    await assert.rejects(() => loaderOptions.fetch('https://example.org/v1/models'), /本机代理/);
 
     mock.state.unauthorized = true;
-    await assert.rejects(() => loaderOptions.fetch(`${base}/v1/models`), (error) => error.signIn === 'expired');
+    await assert.rejects(() => loaderOptions.fetch(`${base}/v1/models`), (error) => error.school === true);
     mock.state.unauthorized = false;
     assert.deepEqual(await hooks.auth.loader(async () => null), {});
 
-    const oauthMethod = hooks.auth.methods.find((method) => method.type === 'oauth');
-    const apiMethod = hooks.auth.methods.find((method) => method.type === 'api');
-    assert.ok(oauthMethod);
-    assert.ok(apiMethod);
+    const [apiMethod] = hooks.auth.methods;
+    assert.equal(hooks.auth.methods.length, 1);
+    assert.equal(apiMethod.type, 'api');
     assert.equal(apiMethod.prompts[0].type, 'password');
-
-    const flow = await oauthMethod.authorize(undefined, { signal: new AbortController().signal });
-    assert.equal(flow.url, `${base}/login`);
-    assert.equal(flow.method, 'auto');
-    assert.equal(flow.opened, true);
-    assert.ok(mock.state.openLoginCalls >= 1);
-
-    const pendingCallback = flow.callback('', {});
-    setTimeout(() => {
-      mock.state.loggedIn = true;
-    }, 250);
-    const result = await pendingCallback;
-    assert.deepEqual(result, { type: 'success', key: PLACEHOLDER_KEY, accountId: PROVIDER_ID });
-
-    const reflow = await oauthMethod.authorize(undefined, {
-      signal: new AbortController().signal,
-      account: { type: 'api', key: TEST_API_KEY },
-    });
-    const preserved = await reflow.callback('', { signal: new AbortController().signal });
-    assert.deepEqual(
-      preserved,
-      { type: 'success', key: TEST_API_KEY, accountId: PROVIDER_ID },
-      '已有 API Key 时重新登录不应被占位标记覆盖'
-    );
+    mock.state.loggedIn = true;
+    for (const body of ['<html>login</html>', '{}', '{"data":[]}', '{"data":[{"id":"constructor"}]}']) {
+      mock.state.invalidBody = body;
+      const result = await apiMethod.authorize({ apiKey: TEST_API_KEY });
+      assert.equal(result.type, 'failed');
+      assert.ok(!result.error.includes(TEST_API_KEY));
+    }
+    mock.state.invalidBody = null;
+    for (const apiKey of [PLACEHOLDER_KEY, 'Bearer bad', 'abc\r\nxyz']) {
+      assert.equal((await apiMethod.authorize({ apiKey })).type, 'failed');
+    }
 
     // API Key 方式：未登录时先弹登录窗口并等待，随后验证 Key。
     mock.state.loggedIn = false;
@@ -333,7 +334,7 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
     mock.state.loggedIn = false;
     const aborted = new AbortController();
     aborted.abort();
-    const flow2 = await oauthMethod.authorize(undefined, { signal: aborted.signal });
+    const flow2 = await apiMethod.authorize({ apiKey: TEST_API_KEY }, { signal: aborted.signal });
     assert.equal(flow2.type, 'failed');
 
     mock.state.loggedIn = true;
@@ -394,7 +395,8 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
       provider,
       { asked: true }
     );
-    assert.equal(expiredUsage.signIn, 'expired');
+    assert.match(expiredUsage.error, /学校登录/);
+    assert.equal(expiredUsage.signIn, undefined);
     assert.equal(expiredUsage.windows.length, 0);
     mock.state.usageUnauthorized = false;
 
@@ -406,14 +408,14 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
       { asked: true }
     );
     assert.ok(forbiddenUsage.error.includes('403'));
-    assert.equal(mock.state.usageRequests, requestsBeforeForbidden + 3);
+    assert.equal(mock.state.usageRequests, requestsBeforeForbidden + 1);
     const forbiddenAgain = await hooks.auth.usage(
       async () => ({ type: 'api', key: TEST_API_KEY }),
       provider,
       { asked: true }
     );
     assert.ok(forbiddenAgain.error.includes('403'));
-    assert.equal(mock.state.usageRequests, requestsBeforeForbidden + 3, '403 后应退避，避免后台轮询反复请求');
+    assert.equal(mock.state.usageRequests, requestsBeforeForbidden + 2, '主接口 403 时不再并发请求其他接口');
     mock.state.usageForbidden = false;
 
     const platformAction = await hooks.auth.action(null, provider, { id: 'open-platform' });

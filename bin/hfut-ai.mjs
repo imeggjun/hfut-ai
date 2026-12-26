@@ -84,7 +84,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function getDaemonHealth(port) {
   try {
     const response = await fetch(`http://127.0.0.1:${port}/__hfut/status`, {
-      cache: 'no-store',
+      cache: 'no-store', redirect: 'error',
       signal: AbortSignal.timeout(1500),
     });
     if (!response.ok) return null;
@@ -369,15 +369,18 @@ async function cmdStop(args) {
   }
   let daemonStopped = false;
   const health = await getDaemonHealth(opts.port);
-  let pid = Number(health?.pid);
-  if ((!Number.isInteger(pid) || pid <= 1) && health) pid = findListeningPid(opts.port);
-  if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
-    try {
-      process.kill(pid, 'SIGTERM');
-      daemonStopped = true;
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline && (await getDaemonHealth(opts.port))) await sleep(120);
-    } catch {}
+  if (health) {
+    const pid = health.pid;
+    if (health.port !== opts.port || typeof health.loggedIn !== 'boolean' ||
+        !health.target || !health.version || pid !== findListeningPid(opts.port) ||
+        !Number.isInteger(pid) || pid <= 1 || pid === process.pid) {
+      fail('无法确认端口上的 HFUT AI 进程，未停止任何服务。');
+    }
+    process.kill(pid, 'SIGTERM');
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline && (await getDaemonHealth(opts.port))) await sleep(120);
+    if (findListeningPid(opts.port) === pid) fail('本地代理尚未退出，请稍后重试。');
+    daemonStopped = true;
   }
   const session = new WebVpnSession({ dataDir: defaultDataDir(), gateway: gatewayBase() });
   const closed = await session.closeBrowser();
