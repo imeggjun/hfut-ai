@@ -122,7 +122,7 @@ export function createLocalProxy({
   target,
   port,
   gateway = session.gateway,
-  version = '0.2.3',
+  version = '0.2.4',
   log = console.log,
   logRequests = (process.env.HFUT_AI_LOG ?? process.env.HFUT_WEBVPN_LOG) !== '0',
 } = {}) {

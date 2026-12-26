@@ -320,7 +320,7 @@ async function main() {
     assert.equal(status0.loggedIn, false);
     assert.equal(status0.ok, true);
     assert.equal(Number.isInteger(status0.pid), true);
-    assert.equal(status0.version, '0.2.3');
+    assert.equal(status0.version, '0.2.4');
 
     const wrongOrigin = await fetch(`${proxyBase}/__hfut/status`, {
       headers: { origin: 'http://127.0.0.1:9999' },

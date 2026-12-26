@@ -99,6 +99,10 @@ function createPlugin(options = {}, pluginInput = {}) {
   const cfg = resolveOptions(options);
   const canUseActions = pluginInput?.magpie?.cardActions === true;
   let starting = null;
+  let modelsInFlight = null;
+  let lastKnownModels = null;
+  let usageUnsupportedUntil = 0;
+  let usageUnsupportedReason = null;
 
   async function getHealth() {
     try {
@@ -318,7 +322,11 @@ function createPlugin(options = {}, pluginInput = {}) {
       const reason = String(info.message || '').trim().slice(0, 180);
       throw new Error(reason ? `AI4S 平台拒绝了用量请求：${reason}` : 'AI4S 平台拒绝了用量请求（HTTP 401）。');
     }
-    if (!response.ok) throw new Error(`AI4S 平台返回 HTTP ${response.status}`);
+    if (!response.ok) {
+      const error = new Error(`AI4S 平台返回 HTTP ${response.status}`);
+      error.permissionDenied = response.status === 403;
+      throw error;
+    }
     try {
       return await response.json();
     } catch {
@@ -462,6 +470,14 @@ function createPlugin(options = {}, pluginInput = {}) {
 
       async usage(getAuth, _provider, usageOptions = {}) {
         const auth = await getAuth();
+        if (Date.now() < usageUnsupportedUntil) {
+          return {
+            plan: 'AI4S 科研一体化平台',
+            error: usageUnsupportedReason || '平台当前未开放额度接口权限。',
+            windows: [],
+            ...usageActions(),
+          };
+        }
         let health = await getHealth();
         if (!health) {
           if (usageOptions?.asked !== true) {
@@ -498,6 +514,11 @@ function createPlugin(options = {}, pluginInput = {}) {
         );
         const report = buildUsageReport({ billing, overview, models });
         if (!billing && !overview && !models) {
+          const rejected = results.filter((item) => item.status === 'rejected');
+          if (rejected.length === results.length && rejected.every((item) => item.reason?.permissionDenied)) {
+            usageUnsupportedUntil = Date.now() + 5 * 60 * 1000;
+            usageUnsupportedReason = rejected[0].reason.message;
+          }
           const firstReason = results.find((item) => item.status === 'rejected')?.reason?.message;
           return {
             plan: report.plan || 'AI4S 科研一体化平台',
@@ -587,79 +608,101 @@ function createPlugin(options = {}, pluginInput = {}) {
           throw error;
         }
         await ensureDaemon();
+        if (!modelsInFlight) {
+          const task = (async () => {
+            let response = null;
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              try {
+                response = await fetch(`${cfg.base}/v1/models`, {
+                  cache: 'no-store',
+                  headers: { authorization: `Bearer ${apiKey}` },
+                  signal: AbortSignal.timeout(15000),
+                });
+              } catch {
+                if (attempt === 0) {
+                  await sleepOrAbort(250);
+                  continue;
+                }
+                return lastKnownModels || provider.models;
+              }
+              if (response.status !== 401) break;
+              const info = await responseErrorInfo(response);
+              if (info.type === 'webvpn_auth_required') {
+                const error = new Error(
+                  '学校登录已过期，请在专用 Chrome 登录窗口完成登录，登录后窗口会自动关闭；若窗口未弹出，请在 Magpie 的 HFUT AI 插件中重新登录。'
+                );
+                error.signIn = 'expired';
+                throw error;
+              }
+              if (attempt === 0) {
+                await sleepOrAbort(250);
+                continue;
+              }
+              const error = new Error('AI4S 平台未接受当前 API Key，请在 Magpie 中重新填写 AI4S API Key。');
+              error.signIn = 'expired';
+              throw error;
+            }
+            if (!response?.ok) return lastKnownModels || provider.models;
 
-        let response;
-        try {
-          response = await fetch(`${cfg.base}/v1/models`, {
-            cache: 'no-store',
-            headers: { authorization: `Bearer ${apiKey}` },
-            signal: AbortSignal.timeout(15000),
-          });
-        } catch {
-          return provider.models;
-        }
+            let payload;
+            try {
+              payload = await response.json();
+            } catch {
+              return lastKnownModels || provider.models;
+            }
+            const list = Array.isArray(payload?.data)
+              ? payload.data
+              : Array.isArray(payload?.models)
+                ? payload.models
+                : [];
+            if (!list.length) return lastKnownModels || provider.models;
 
-        if (response.status === 401) {
-          const info = await responseErrorInfo(response);
-          const message =
-            info.type === 'webvpn_auth_required'
-              ? '学校登录已过期，请在专用 Chrome 登录窗口完成登录，登录后窗口会自动关闭；若窗口未弹出，请在 Magpie 的 HFUT AI 插件中重新登录。'
-              : 'AI4S 平台未接受当前 API Key，请在 Magpie 中重新填写 AI4S API Key。';
-          const error = new Error(message);
-          error.signIn = 'expired';
-          throw error;
-        }
-        if (!response.ok) return provider.models;
-
-        let payload;
-        try {
-          payload = await response.json();
-        } catch {
-          return provider.models;
-        }
-        const list = Array.isArray(payload?.data)
-          ? payload.data
-          : Array.isArray(payload?.models)
-            ? payload.models
-            : [];
-        if (!list.length) return provider.models;
-
-        const fallbackModel = {
-          name: 'HFUT Model',
-          limit: { context: 128000, output: 8192 },
-          tool_call: true,
-        };
-        const models = {};
-        for (const item of list) {
-          const id = item?.id || item?.name;
-          if (!id) continue;
-          const modelTemplate =
-            provider.models?.[id] || provider.models?.['DeepSeek-V4.1-Flash'] || fallbackModel;
-          const baseApi =
-            modelTemplate.api && typeof modelTemplate.api === 'object' ? modelTemplate.api : {};
-          const contextLength = Number(
-            item.context_length ||
-              item.context_window ||
-              item.max_context_length ||
-              modelTemplate.limit?.context
-          );
-          models[id] = {
-            ...modelTemplate,
-            id,
-            name: item.name || item.display_name || id,
-            api: {
-              ...baseApi,
-              id,
-              url: `${cfg.base}/v1`,
-              npm: baseApi.npm || '@ai-sdk/openai-compatible',
-            },
-            limit: {
-              context: Number.isFinite(contextLength) && contextLength > 0 ? contextLength : 128000,
-              output: modelTemplate.limit?.output || 8192,
-            },
+            const fallbackModel = {
+              name: 'HFUT Model',
+              limit: { context: 128000, output: 8192 },
+              tool_call: true,
+            };
+            const models = {};
+            for (const item of list) {
+              const id = item?.id || item?.name;
+              if (!id) continue;
+              const modelTemplate =
+                provider.models?.[id] || provider.models?.['DeepSeek-V4.1-Flash'] || fallbackModel;
+              const baseApi =
+                modelTemplate.api && typeof modelTemplate.api === 'object' ? modelTemplate.api : {};
+              const contextLength = Number(
+                item.context_length ||
+                  item.context_window ||
+                  item.max_context_length ||
+                  modelTemplate.limit?.context
+              );
+              models[id] = {
+                ...modelTemplate,
+                id,
+                name: item.name || item.display_name || id,
+                api: {
+                  ...baseApi,
+                  id,
+                  url: `${cfg.base}/v1`,
+                  npm: baseApi.npm || '@ai-sdk/openai-compatible',
+                },
+                limit: {
+                  context: Number.isFinite(contextLength) && contextLength > 0 ? contextLength : 128000,
+                  output: modelTemplate.limit?.output || 8192,
+                },
+              };
+            }
+            if (!Object.keys(models).length) return lastKnownModels || provider.models;
+            lastKnownModels = models;
+            return models;
+          })();
+          modelsInFlight = task;
+          const cleanup = () => {
+            if (modelsInFlight === task) modelsInFlight = null;
           };
+          task.then(cleanup, cleanup);
         }
-        return Object.keys(models).length ? models : provider.models;
+        return modelsInFlight;
       },
     },
   });

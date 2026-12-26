@@ -16,8 +16,12 @@ function createMockProxy() {
     openLoginCalls: 0,
     platformOpened: 0,
     lastAuthorization: null,
+    modelRequests: 0,
+    failModelsOnce: false,
     usageUnauthorized: false,
     usageRequiresKey: false,
+    usageForbidden: false,
+    usageRequests: 0,
     usageAuthorization: null,
     usageSawKey: false,
   };
@@ -46,6 +50,7 @@ function createMockProxy() {
       return;
     }
     if (url.pathname === '/v1/models') {
+      state.modelRequests += 1;
       state.lastAuthorization = req.headers.authorization || null;
       if (state.unauthorized) {
         res.writeHead(401, { 'content-type': 'application/json' });
@@ -55,6 +60,12 @@ function createMockProxy() {
       if (state.rejectKey) {
         res.writeHead(401, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: { type: 'Unauthorized', message: 'invalid api key' } }));
+        return;
+      }
+      if (state.failModelsOnce) {
+        state.failModelsOnce = false;
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { type: 'Unauthorized', message: 'temporary auth hiccup' } }));
         return;
       }
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -71,8 +82,14 @@ function createMockProxy() {
       return;
     }
     if (url.pathname.startsWith('/v2/')) {
+      state.usageRequests += 1;
       state.usageAuthorization = req.headers.authorization || null;
       if (req.headers.authorization) state.usageSawKey = true;
+      if (state.usageForbidden) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'API key does not have permission' } }));
+        return;
+      }
       if (state.usageUnauthorized) {
         res.writeHead(401, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: { type: 'webvpn_auth_required' } }));
@@ -190,6 +207,16 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
     assert.equal(models['Mock-New-Model'].name, 'Mock New Model');
     assert.equal(models['Mock-New-Model'].limit.context, 65536);
     assert.equal(mock.state.lastAuthorization, `Bearer ${TEST_API_KEY}`);
+    assert.equal(JSON.stringify(models).includes(TEST_API_KEY), false, '返回给 Magpie 的模型列表不能包含 API Key');
+
+    const requestsBeforeRetry = mock.state.modelRequests;
+    mock.state.failModelsOnce = true;
+    const retriedModels = await hooks.provider.models(
+      magpieProvider,
+      { auth: { type: 'api', key: TEST_API_KEY } }
+    );
+    assert.ok(retriedModels['DeepSeek-V4.1-Flash']);
+    assert.equal(mock.state.modelRequests, requestsBeforeRetry + 2, '模型接口瞬时 401 应自动重试一次');
 
     await assert.rejects(
       () => hooks.provider.models(magpieProvider, { auth: { type: 'api', key: PLACEHOLDER_KEY } }),
@@ -347,6 +374,24 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
     assert.equal(expiredUsage.signIn, 'expired');
     assert.equal(expiredUsage.windows.length, 0);
     mock.state.usageUnauthorized = false;
+
+    mock.state.usageForbidden = true;
+    const requestsBeforeForbidden = mock.state.usageRequests;
+    const forbiddenUsage = await hooks.auth.usage(
+      async () => ({ type: 'api', key: TEST_API_KEY }),
+      provider,
+      { asked: true }
+    );
+    assert.ok(forbiddenUsage.error.includes('403'));
+    assert.equal(mock.state.usageRequests, requestsBeforeForbidden + 3);
+    const forbiddenAgain = await hooks.auth.usage(
+      async () => ({ type: 'api', key: TEST_API_KEY }),
+      provider,
+      { asked: true }
+    );
+    assert.ok(forbiddenAgain.error.includes('403'));
+    assert.equal(mock.state.usageRequests, requestsBeforeForbidden + 3, '403 后应退避，避免后台轮询反复请求');
+    mock.state.usageForbidden = false;
 
     const platformAction = await hooks.auth.action(null, provider, { id: 'open-platform' });
     assert.ok(platformAction.message.includes('打开'));
