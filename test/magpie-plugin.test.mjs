@@ -18,6 +18,7 @@ function createMockProxy() {
     lastAuthorization: null,
     modelRequests: 0,
     failModelsOnce: false,
+    includeSecretAsModel: false,
     usageUnauthorized: false,
     usageRequiresKey: false,
     usageForbidden: false,
@@ -76,6 +77,9 @@ function createMockProxy() {
             { id: 'DeepSeek-V4.1-Flash', object: 'model' },
             { id: 'GLM-5.3', object: 'model' },
             { id: 'Mock-New-Model', object: 'model', name: 'Mock New Model', context_length: 65536 },
+            ...(state.includeSecretAsModel
+              ? [{ id: TEST_API_KEY, object: 'model', name: TEST_API_KEY }]
+              : []),
           ],
         })
       );
@@ -217,6 +221,25 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
     );
     assert.ok(retriedModels['DeepSeek-V4.1-Flash']);
     assert.equal(mock.state.modelRequests, requestsBeforeRetry + 2, '模型接口瞬时 401 应自动重试一次');
+
+    mock.state.includeSecretAsModel = true;
+    const filteredModels = await hooks.provider.models(
+      magpieProvider,
+      { auth: { type: 'api', key: TEST_API_KEY } }
+    );
+    assert.deepEqual(Object.keys(filteredModels).sort(), ['DeepSeek-V4.1-Flash', 'GLM-5.3', 'Mock-New-Model']);
+    assert.equal(JSON.stringify(filteredModels).includes(TEST_API_KEY), false, '上游异常返回 Key 时也必须过滤');
+    mock.state.includeSecretAsModel = false;
+
+    const keyLikeModelId = 'sk-e2testkey1234567890';
+    const dirtyProvider = {
+      models: {
+        ...magpieProvider.models,
+        [keyLikeModelId]: { id: keyLikeModelId, name: keyLikeModelId },
+      },
+    };
+    const noAuthModels = await hooks.provider.models(dirtyProvider, {});
+    assert.equal(JSON.stringify(noAuthModels).includes(keyLikeModelId), false, '模板里残留的 Key 条目不能透传');
 
     await assert.rejects(
       () => hooks.provider.models(magpieProvider, { auth: { type: 'api', key: PLACEHOLDER_KEY } }),

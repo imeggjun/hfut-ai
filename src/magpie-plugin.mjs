@@ -270,6 +270,23 @@ function createPlugin(options = {}, pluginInput = {}) {
     return null;
   }
 
+function isSafeModelId(id, apiKey) {
+  if (typeof id !== 'string' || !id || id !== id.trim()) return false;
+  if (apiKey && (id === apiKey || id.includes(apiKey))) return false;
+  if (/^(sk|pk|rk)-[A-Za-z0-9_-]{6,}$/i.test(id)) return false;
+  if (/^(bearer|basic)\s+/i.test(id)) return false;
+  return /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(id);
+}
+
+function sanitizeModelMap(models, apiKey) {
+  const clean = {};
+  if (!models || typeof models !== 'object') return clean;
+  for (const [id, model] of Object.entries(models)) {
+    if (isSafeModelId(id, apiKey)) clean[id] = model;
+  }
+  return clean;
+}
+
   async function validateApiKey(apiKey, signal) {
     const timeout = AbortSignal.timeout(20000);
     const combined =
@@ -598,7 +615,7 @@ function createPlugin(options = {}, pluginInput = {}) {
     provider: {
       id: PROVIDER_ID,
       async models(provider, { auth } = {}) {
-        if (!auth) return provider.models;
+        if (!auth) return sanitizeModelMap(provider.models, null);
         const apiKey = apiKeyFromAuth(auth);
         if (!apiKey) {
           const error = new Error(
@@ -607,6 +624,7 @@ function createPlugin(options = {}, pluginInput = {}) {
           error.signIn = 'expired';
           throw error;
         }
+        const safeTemplateModels = sanitizeModelMap(provider.models, apiKey);
         await ensureDaemon();
         if (!modelsInFlight) {
           const task = (async () => {
@@ -623,7 +641,7 @@ function createPlugin(options = {}, pluginInput = {}) {
                   await sleepOrAbort(250);
                   continue;
                 }
-                return lastKnownModels || provider.models;
+                return lastKnownModels || safeTemplateModels;
               }
               if (response.status !== 401) break;
               const info = await responseErrorInfo(response);
@@ -642,20 +660,20 @@ function createPlugin(options = {}, pluginInput = {}) {
               error.signIn = 'expired';
               throw error;
             }
-            if (!response?.ok) return lastKnownModels || provider.models;
+            if (!response?.ok) return lastKnownModels || safeTemplateModels;
 
             let payload;
             try {
               payload = await response.json();
             } catch {
-              return lastKnownModels || provider.models;
+              return lastKnownModels || safeTemplateModels;
             }
             const list = Array.isArray(payload?.data)
               ? payload.data
               : Array.isArray(payload?.models)
                 ? payload.models
                 : [];
-            if (!list.length) return lastKnownModels || provider.models;
+            if (!list.length) return lastKnownModels || safeTemplateModels;
 
             const fallbackModel = {
               name: 'HFUT Model',
@@ -664,10 +682,11 @@ function createPlugin(options = {}, pluginInput = {}) {
             };
             const models = {};
             for (const item of list) {
-              const id = item?.id || item?.name;
-              if (!id) continue;
+              const rawId = item?.id || item?.name;
+              const id = typeof rawId === 'string' ? rawId.trim() : '';
+              if (!isSafeModelId(id, apiKey)) continue;
               const modelTemplate =
-                provider.models?.[id] || provider.models?.['DeepSeek-V4.1-Flash'] || fallbackModel;
+                safeTemplateModels[id] || safeTemplateModels['DeepSeek-V4.1-Flash'] || fallbackModel;
               const baseApi =
                 modelTemplate.api && typeof modelTemplate.api === 'object' ? modelTemplate.api : {};
               const contextLength = Number(
@@ -692,7 +711,7 @@ function createPlugin(options = {}, pluginInput = {}) {
                 },
               };
             }
-            if (!Object.keys(models).length) return lastKnownModels || provider.models;
+            if (!Object.keys(models).length) return lastKnownModels || safeTemplateModels;
             lastKnownModels = models;
             return models;
           })();
