@@ -1,6 +1,6 @@
 {
   "name": "hfut-ai",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "HFUT AI: sign in to the official HFUT AI4S platform in a real Chrome window and use its models from Magpie or any OpenAI-compatible client through a loopback-only proxy. No cookie export.",
   "type": "module",
   "main": "./src/magpie-plugin.mjs",

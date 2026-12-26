@@ -166,14 +166,23 @@ function createMockGateway() {
       }
 
       if (upstreamPath === '/v1/chat/completions' && req.method === 'POST') {
-        const { model } = JSON.parse((await readBody(req)).toString());
+        const { model, stream, stream_options, messages, tools } = JSON.parse((await readBody(req)).toString());
         if (req.headers.authorization !== 'Bearer local-test-key' || req.headers['x-api-key']) {
           res.writeHead(401);
           res.end('{}');
           return;
         }
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ model, choices: [{ message: { content: 'ok' } }] }));
+        if (stream !== false || stream_options) return res.end('invalid stream options');
+        if (tools?.length && messages.at(-1)?.role === 'user') {
+          const tool = { id: 'lookup-1', type: 'function', function: { name: 'lookup', arguments: '{"city":"合肥"}' } };
+          res.end(JSON.stringify({ model, choices: [
+            { finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [tool] } },
+          ] }));
+          return;
+        }
+        const content = messages.at(-1)?.tool_call_id === 'lookup-1' ? messages.at(-1).content : 'ok';
+        res.end(JSON.stringify({ model, choices: [{ finish_reason: 'stop', message: { content } }] }));
         return;
       }
 
@@ -333,7 +342,7 @@ async function main() {
     assert.equal(status0.loggedIn, false);
     assert.equal(status0.ok, true);
     assert.equal(Number.isInteger(status0.pid), true);
-    assert.equal(status0.version, '0.3.0');
+    assert.equal(status0.version, '0.4.0');
 
     const wrongOrigin = await fetch(`${proxyBase}/__hfut/status`, {
       headers: { origin: 'http://127.0.0.1:9999' },
@@ -431,6 +440,47 @@ async function main() {
       assert.equal((await response.json()).model, model);
     }));
     console.log('[5b] 插件 → 代理 → Chrome → 模拟平台四路并发，逐一核对凭据和模型 ✓');
+
+    const buffered = await loader.fetch(proxyBase + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: names[1], stream: true, stream_options: { include_usage: true },
+        messages: [{ role: 'user', content: 'test' }] }),
+    });
+    const events = (await buffered.text()).trim().split('\n\n');
+    assert.equal(events.pop(), 'data: [DONE]');
+    const choices = events.map(event => JSON.parse(event.slice(6)).choices[0]);
+    assert.equal(choices[1].delta.content, 'ok');
+    assert.equal(choices.at(-1).finish_reason, 'stop');
+    assert.equal((await getStatus(proxyPort)).bufferedChat.completed, 5);
+    console.log('[5c] 代理整包接收后转换为标准聊天 SSE ✓');
+
+    const toolChat = async (model, messages) => {
+      const response = await loader.fetch(proxyBase + '/v1/chat/completions', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model, messages, stream: true,
+          tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }] }),
+      });
+      assert.equal(response.status, 200);
+      const frames = (await response.text()).trim().split('\n\n');
+      assert.equal(frames.pop(), 'data: [DONE]');
+      return frames.map(frame => JSON.parse(frame.slice(6)).choices[0]);
+    };
+    await Promise.all(names.map(async model => {
+      const messages = [{ role: 'user', content: '查询' }];
+      const first = await toolChat(model, messages);
+      assert.equal(first.at(-1).finish_reason, 'tool_calls');
+      const parts = first.flatMap(c => c.delta.tool_calls ?? []);
+      const { id, type, function: fn } = parts[0];
+      const args = parts.map(part => part.function.arguments).join('');
+      assert.deepEqual(JSON.parse(args), { city: '合肥' });
+      assert.equal(fn.name, 'lookup');
+      messages.push({ role: 'assistant', content: null, tool_calls: [
+        { id, type, function: { name: fn.name, arguments: args } },
+      ] }, { role: 'tool', tool_call_id: id, content: '回传-' + model });
+      const second = await toolChat(model, messages);
+      assert.equal(second.map(c => c.delta.content).join(''), '回传-' + model);
+    }));
+    console.log('[5d] 四模型模拟两轮工具调用，参数完整且结果不串线 ✓');
 
     const echoRes = await fetch(`${proxyBase}/v1/echo?foo=bar`, {
       method: 'POST',

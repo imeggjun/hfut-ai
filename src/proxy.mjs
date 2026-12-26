@@ -1,4 +1,6 @@
 import http from 'node:http';
+import { chatRequest } from './chat-format.mjs';
+import { createBufferedChat } from './buffered-chat.mjs';
 import { joinTargetUrl } from './wengine.mjs';
 
 const HOP_BY_HOP = new Set([
@@ -122,11 +124,14 @@ export function createLocalProxy({
   target,
   port,
   gateway = session.gateway,
-  version = '0.3.0',
+  version = '0.4.0',
+  bufferChat = process.env.HFUT_AI_BUFFER_CHAT !== '0',
+  chatOptions,
   log = console.log,
   logRequests = (process.env.HFUT_AI_LOG ?? process.env.HFUT_WEBVPN_LOG) !== '0',
 } = {}) {
   const startedAt = Date.now();
+  const chat = createBufferedChat(chatOptions);
   const reservedPaths = new Set([
     '/__hfut/status',
     '/__hfut/open-login',
@@ -185,7 +190,7 @@ export function createLocalProxy({
     );
   }
 
-  function hostAllowed(req) {
+  function hostAllowed(req, port) {
     const host = String(req.headers.host || '').toLowerCase();
     if (!host) return false;
     return (
@@ -208,12 +213,13 @@ export function createLocalProxy({
       return sendJson(res, 400, errorBody('无效的本地请求路径', 'webvpn_bad_request'));
     }
 
-    if (!hostAllowed(req)) {
+    const listeningPort = server.address()?.port ?? port;
+    if (!hostAllowed(req, listeningPort)) {
       return sendJson(res, 403, errorBody('只接受发往 127.0.0.1 的本地请求', 'webvpn_forbidden_host'));
     }
 
     const originHeader = req.headers.origin;
-    const allowedOrigin = corsOrigin(originHeader, port);
+    const allowedOrigin = corsOrigin(originHeader, listeningPort);
     if (originHeader && !allowedOrigin) {
       return sendJson(res, 403, errorBody('不接受来自其他网页的跨域请求', 'webvpn_forbidden_origin'));
     }
@@ -254,8 +260,10 @@ export function createLocalProxy({
           browserMode,
           windowVisible: browserMode === 'window',
           target,
-          port,
+          port: listeningPort,
           version,
+          bufferedChat: { enabled: bufferChat, ...chat.stats },
+          recovery: chat.recovery,
           uptimeMs: Date.now() - startedAt,
         },
         corsHeaders
@@ -395,31 +403,37 @@ export function createLocalProxy({
       if (!res.write(buffer)) await waitForDrainOrClose(res);
     };
 
-    let result;
-    try {
-      result = await session.streamFetch({
-        url: upstreamUrl,
-        method: req.method,
-        headers,
-        body,
-        onHead,
-        onChunk,
-        signal: controller.signal,
-      });
-    } catch (error) {
-      streamError = error;
-      result = { kind: 'network-error', message: String(error.message || error) };
-    }
-
-    const elapsed = Date.now() - started;
     const logLine = (status, note = '') => {
       if (!logRequests) return;
       log(
         `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> ${status}${
           note ? ` (${note})` : ''
-        } (${elapsed} ms)`
+        } (${Date.now() - started} ms)`
       );
     };
+
+    const options = { url: upstreamUrl, method: req.method, headers, body, signal: controller.signal };
+    if (res.destroyed) return;
+    if (bufferChat && req.method === 'POST' && /^\/v1\/chat\/completions\/?$/.test(pathname) &&
+        !headers['content-encoding']) {
+      const request = chatRequest(body);
+      if (request) return chat.handle({
+        session, options, request, res, corsHeaders, sendJson, onChunk, log: logLine,
+        login() {
+          session.markAuthRequired();
+          triggerLogin();
+          return authRequiredMessage() || '学校登录已过期，请完成认证后重试。';
+        },
+      });
+    }
+
+    let result;
+    try {
+      result = await session.streamFetch({ ...options, onHead, onChunk });
+    } catch (error) {
+      streamError = error;
+      result = { kind: 'network-error', message: String(error.message || error) };
+    }
 
     if (result.kind === 'aborted') {
       if (!res.destroyed && !res.writableEnded) res.destroy();

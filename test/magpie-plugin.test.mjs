@@ -30,7 +30,7 @@ function createMockProxy() {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname === '/__hfut/status') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, port: server.address().port, version: state.version || "0.3.0", target: state.target || "http://172.31.243.207/", loggedIn: state.loggedIn, loginWindow: !state.loggedIn }));
+      res.end(JSON.stringify({ ok: true, port: server.address().port, version: state.version || "0.4.0", target: state.target || "http://172.31.243.207/", loggedIn: state.loggedIn, loginWindow: !state.loggedIn }));
       return;
     }
     if (url.pathname === '/__hfut/open-login' && req.method === 'POST') {
@@ -80,7 +80,7 @@ function createMockProxy() {
           data: [
             { id: 'DeepSeek-V4.1-Flash', object: 'model' },
             { id: 'GLM-5.3', object: 'model' },
-            { id: 'Mock-New-Model', object: 'model', name: state.includeSecretAsModel ? TEST_API_KEY : 'Mock New Model', context_length: 65536 },
+            { id: 'Mock-New-Model', object: 'model', name: state.includeSecretAsModel ? TEST_API_KEY : 'Mock New Model', context_length: 65536, max_output_tokens: 16384 },
             ...(state.includeSecretAsModel
               ? [{ id: TEST_API_KEY, object: 'model', name: TEST_API_KEY }]
               : []),
@@ -213,7 +213,10 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
     assert.equal(models['Mock-New-Model'].api.id, 'Mock-New-Model');
     assert.equal(models['Mock-New-Model'].api.url, `${base}/v1`);
     assert.equal(models['Mock-New-Model'].name, 'Mock New Model');
-    assert.equal(models['Mock-New-Model'].limit.context, 65536);
+    assert.deepEqual(models['Mock-New-Model'].limit, { context: 65536, output: 16384 });
+    for (const id of ['GLM-5.3', 'DeepSeek-V4.1-Flash']) {
+      assert.deepEqual(models[id].limit, provider.models[id].limit);
+    }
     assert.equal(mock.state.lastAuthorization, `Bearer ${TEST_API_KEY}`);
     assert.equal(JSON.stringify(models).includes(TEST_API_KEY), false, '返回给 Magpie 的模型列表不能包含 API Key');
 

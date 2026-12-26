@@ -2,6 +2,7 @@
 // HFUT AI：合肥工业大学 AI4S 平台本地助手（网瑞达 Wengine 网关）
 // 正常浏览器登录窗口 + 仅监听 127.0.0.1 的本地反向代理。
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { WebVpnSession, defaultDataDir } from '../src/session.mjs';
 import { createLocalProxy } from '../src/proxy.mjs';
@@ -97,6 +98,17 @@ async function getDaemonHealth(port) {
 
 function findListeningPid(port) {
   try {
+    if (process.platform === 'win32') {
+      const netstat = path.join(process.env.SystemRoot, 'System32', 'netstat.exe');
+      const result = spawnSync(netstat, ['-ano', '-p', 'tcp'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+      if (result.status !== 0) return null;
+      for (const row of result.stdout.split(/\r?\n/)) {
+        const [protocol, local, remote, state, pid] = row.trim().split(/\s+/);
+        if (protocol === 'TCP' && local === '127.0.0.1:' + port && remote === '0.0.0.0:0' &&
+            state === 'LISTENING') return Number(pid);
+      }
+      return null;
+    }
     const found = spawnSync(
       '/usr/sbin/lsof',
       ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'],

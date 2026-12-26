@@ -57,7 +57,10 @@ function findNode(options = {}) {
     options.nodePath,
     process.env.HFUT_AI_NODE,
     process.env.HFUT_WEBVPN_NODE,
+    /^node(?:\.exe)?$/i.test(path.basename(process.execPath)) && process.execPath,
     globalThis.Bun?.which?.('node'),
+    ...[process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]
+      .filter(Boolean).map(dir => path.join(dir, 'nodejs', 'node.exe')),
     '/opt/homebrew/bin/node',
     '/opt/homebrew/opt/node@22/bin/node',
     '/usr/local/bin/node',
@@ -70,6 +73,7 @@ function findNode(options = {}) {
       return candidate;
     } catch {}
   }
+  if (process.platform === 'win32') throw new Error('找不到 Node.js 22+，请用 HFUT_AI_NODE 指定 node.exe 的完整路径。');
   const which = spawnSync('/usr/bin/which', ['node'], {
     encoding: 'utf8',
     env: {

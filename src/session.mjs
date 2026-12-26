@@ -22,6 +22,8 @@ export function findChrome(env = process.env) {
   const candidates = [
     env.HFUT_AI_CHROME_PATH,
     env.HFUT_WEBVPN_CHROME_PATH,
+    ...[env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA]
+      .filter(Boolean).map(dir => path.join(dir, 'Google', 'Chrome', 'Application', 'chrome.exe')),
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     path.join(os.homedir(), 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
     '/Applications/Chromium.app/Contents/MacOS/Chromium',
@@ -184,6 +186,7 @@ export class WebVpnSession {
   }
 
   _findChromePids() {
+    if (process.platform === 'win32') return []; // Windows 通过专用目录中的 DevToolsActivePort 重连。
     try {
       const result = spawnSync('/bin/ps', ['-axo', 'pid=,command='], {
         encoding: 'utf8',
@@ -424,12 +427,13 @@ export class WebVpnSession {
     const child = spawn(chromePath, args, { detached: true, stdio: 'ignore' });
     child.unref();
     let exitInfo = null;
+    child.once('error', (error) => { exitInfo = { code: error.code }; });
     child.once('exit', (code, signal) => {
       exitInfo = { code, signal };
     });
 
     const deadline = Date.now() + 25000;
-    while (Date.now() < deadline && !fs.existsSync(portFile)) {
+    while (!exitInfo && Date.now() < deadline && !fs.existsSync(portFile)) {
       await sleep(100);
     }
     if (!fs.existsSync(portFile)) {
@@ -826,7 +830,9 @@ export class WebVpnSession {
   }
 
   async streamFetch({ url, method = 'GET', headers = {}, body = null, onHead, onChunk, onEnd, signal } = {}) {
+    if (signal?.aborted) return { kind: 'aborted' };
     const page = await this.getEnginePage();
+    if (signal?.aborted) return { kind: 'aborted' };
     const id = `${process.pid}-${++this._pageRequestSeq}-${Date.now()}`;
     const info = { onHead, onChunk, onEnd, authKind: null, error: null };
     this._pageRequests.set(id, info);
@@ -842,10 +848,7 @@ export class WebVpnSession {
         .catch(() => {});
     };
     const onAbort = () => abortInPage();
-    if (signal) {
-      if (signal.aborted) onAbort();
-      else signal.addEventListener('abort', onAbort, { once: true });
-    }
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     try {
       let result;

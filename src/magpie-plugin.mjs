@@ -1,10 +1,10 @@
+import { modelIds, modelLimits } from './models.mjs';
 import { createDaemon } from './daemon.mjs';
 import { buildUsageReport } from './platform.mjs';
 
 const ID = 'hfut-ai';
 const PLACEHOLDER_KEY = 'local-browser-session';
 const SDK = '@ai-sdk/openai-compatible';
-const SEEDS = ['DeepSeek-V4.1-Flash', 'GLM-5.3', 'GLM-5.3-Flash', 'Qwen3.8-Flash'];
 const KEY_REQUIRED = '请在 HFUT AI 插件中填写 AI4S API Key。学校登录完成后仍需要密钥。';
 const SCHOOL_LOGIN = '学校登录已过期，请在专用 Chrome 窗口完成登录后重试。';
 const KEY_REJECTED = 'AI4S 平台未接受当前 API Key，请检查或重新填写密钥。';
@@ -30,11 +30,10 @@ function modelMap(items, key, base) {
     const id = item?.id ?? item?.name;
     if (!safeLabel(id, key) || !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(id) || Object.hasOwn(Object.prototype, id)) continue;
     const name = item.name || item.display_name;
-    const context = Number(item.context_length ?? item.context_window ?? item.max_context_length);
     models[id] = {
       id, name: safeLabel(name, key) ? name : id, tool_call: true,
       api: { id, url: base + '/v1', npm: SDK },
-      limit: { context: Number.isSafeInteger(context) && context > 0 ? context : 128000, output: 8192 },
+      limit: modelLimits(id, item),
     };
   }
   if (!Object.keys(models).length) throw new Error('AI4S 未返回可用模型，请检查账号权限。');
@@ -172,8 +171,8 @@ async function server(input, options) {
       config.provider ??= {};
       config.provider[ID] ??= {
         name: 'HFUT AI', npm: SDK, api: base + '/v1',
-        models: Object.fromEntries(SEEDS.map(name => [name, {
-          name, limit: { context: 128000, output: 8192 }, tool_call: true,
+        models: Object.fromEntries(modelIds.map(name => [name, {
+          name, limit: modelLimits(name), tool_call: true,
         }])),
       };
     },
