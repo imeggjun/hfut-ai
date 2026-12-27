@@ -14,6 +14,7 @@ import { chromium } from 'playwright-core';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 const cliPath = path.join(root, 'bin', 'hfut-ai.mjs');
+const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
 
 const TARGET = 'http://172.31.243.207';
 // 模拟网关专用夹具（与真实网关参数无关）。
@@ -342,7 +343,7 @@ async function main() {
     assert.equal(status0.loggedIn, false);
     assert.equal(status0.ok, true);
     assert.equal(Number.isInteger(status0.pid), true);
-    assert.equal(status0.version, '0.4.0');
+    assert.equal(status0.version, PKG_VERSION);
 
     const wrongOrigin = await fetch(`${proxyBase}/__hfut/status`, {
       headers: { origin: 'http://127.0.0.1:9999' },

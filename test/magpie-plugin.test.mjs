@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
 import plugin from '../src/magpie-plugin.mjs';
+
+const PKG_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
 const TEST_API_KEY = 'unit-test-api-key';
 const TEST_BAD_KEY = 'unit-test-bad-key';
@@ -30,7 +33,7 @@ function createMockProxy() {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname === '/__hfut/status') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, port: server.address().port, version: state.version || "0.4.0", target: state.target || "http://172.31.243.207/", loggedIn: state.loggedIn, loginWindow: !state.loggedIn }));
+      res.end(JSON.stringify({ ok: true, port: server.address().port, version: state.version || PKG_VERSION, target: state.target || "http://172.31.243.207/", loggedIn: state.loggedIn, loginWindow: !state.loggedIn }));
       return;
     }
     if (url.pathname === '/__hfut/open-login' && req.method === 'POST') {

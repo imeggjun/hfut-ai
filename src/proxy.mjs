@@ -1,7 +1,12 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import { chatRequest } from './chat-format.mjs';
 import { createBufferedChat } from './buffered-chat.mjs';
 import { joinTargetUrl } from './wengine.mjs';
+
+const PACKAGE_VERSION = JSON.parse(
+  fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+).version;
 
 const HOP_BY_HOP = new Set([
   'connection',
@@ -128,7 +133,7 @@ export function createLocalProxy({
   target,
   port,
   gateway = session.gateway,
-  version = '0.4.0',
+  version = PACKAGE_VERSION,
   bufferChat = process.env.HFUT_AI_BUFFER_CHAT !== '0',
   chatOptions,
   log = console.log,
