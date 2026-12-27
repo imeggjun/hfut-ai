@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { WebVpnSession, defaultDataDir, findChrome } from '../src/session.mjs';
+import { WebVpnSession } from '../src/session.mjs';
+import { findChrome, findLsof } from '../src/paths.mjs';
 import { createLocalProxy } from '../src/proxy.mjs';
 import { buildUsageReport } from '../src/platform.mjs';
 import { modelLimits } from '../src/models.mjs';
@@ -118,7 +119,7 @@ async function getDaemonHealth(port) {
 function findListeningPid(port) {
   try {
     if (process.platform === 'win32') {
-      const netstat = path.join(process.env.SystemRoot, 'System32', 'netstat.exe');
+      const netstat = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'netstat.exe');
       const result = spawnSync(netstat, ['-ano', '-p', 'tcp'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
       if (result.status !== 0) return null;
       for (const row of result.stdout.split(/\r?\n/)) {
@@ -129,7 +130,7 @@ function findListeningPid(port) {
       return null;
     }
     const found = spawnSync(
-      '/usr/sbin/lsof',
+      findLsof(),
       ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'],
       { encoding: 'utf8', timeout: 2000 }
     );
@@ -138,6 +139,27 @@ function findListeningPid(port) {
   } catch {
     return null;
   }
+}
+
+export function redactLogText(text) {
+  return String(text || '')
+    .replace(/(authorization\s*[:=]\s*["']?(?:bearer|basic)\s+)[^\s"',;]+/gi, '$1<REDACTED>')
+    .replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 <REDACTED>')
+    .replace(/\b((?:sk|pk|rk)-[A-Za-z0-9_-]{6,})\b/gi, '<REDACTED_KEY>')
+    .replace(/([?&](?:api[_-]?key|token|access_token|secret)=)[^&\s]+/gi, '$1<REDACTED>')
+    .replace(/((?:set-)?cookie\s*[:=]\s*)[^\r\n]+/gi, '$1<REDACTED>')
+    .replace(/(https?:\/\/[^/\s:@]+:)[^/\s@]+@/gi, '$1<REDACTED>@');
+}
+
+function rotateLogIfNeeded(logPath, maxBytes = 5 * 1024 * 1024) {
+  try {
+    const stat = fs.statSync(logPath);
+    if (stat.size >= maxBytes) {
+      const rotated = `${logPath}.1`;
+      try { fs.rmSync(rotated, { force: true }); } catch {}
+      fs.renameSync(logPath, rotated);
+    }
+  } catch {}
 }
 
 async function fetchLocalJson(port, pathname, headers = {}) {
@@ -152,7 +174,10 @@ async function fetchLocalJson(port, pathname, headers = {}) {
   } catch {}
   if (!response.ok) {
     const message = data?.error?.message || `本地代理返回 HTTP ${response.status}`;
-    throw new Error(String(message).slice(0, 300));
+    const error = new Error(String(message).slice(0, 300));
+    error.status = response.status;
+    error.type = data?.error?.type ?? data?.type ?? null;
+    throw error;
   }
   return data;
 }
@@ -225,6 +250,7 @@ async function ensureService(config, explicitPort = null) {
 function startDetached(config, args) {
   fs.mkdirSync(config.dataDir, { recursive: true });
   const logPath = path.join(config.dataDir, 'daemon.log');
+  rotateLogIfNeeded(logPath);
   const logFd = fs.openSync(logPath, 'a', 0o600);
   const env = applyConfigToEnv(config, process.env);
   env.HFUT_AI_LAUNCHER = 'standalone';
@@ -289,26 +315,58 @@ async function cmdStart(args) {
   applyConfigEnv(config);
   const normalizedTarget = config.target;
 
-  if (!force) {
-    const existing = await locateService(config, overrides.port ?? null);
-    if (existing) {
-      console.log(`hfut-ai v${VERSION}`);
-      console.log(`本地代理已在运行：http://127.0.0.1:${existing.health.port}/v1（PID ${existing.health.pid}）`);
-      console.log(`登录状态：${existing.health.loggedIn ? '已登录' : '等待登录'}`);
-      console.log('如需重启，请先运行 hfut-ai stop，或使用 hfut-ai start --force。');
-      return { shouldExit: true, code: 0 };
+  const existing = await locateService(config, overrides.port ?? null);
+  let previousPid = null;
+  if (existing && !force) {
+    console.log(`hfut-ai v${VERSION}`);
+    console.log(`本地代理已在运行：http://127.0.0.1:${existing.health.port}/v1（PID ${existing.health.pid}）`);
+    console.log(`登录状态：${existing.health.loggedIn ? '已登录' : '等待登录'}`);
+    console.log('如需重启，请先运行 hfut-ai stop，或使用 hfut-ai start --force。');
+    return { shouldExit: true, code: 0 };
+  }
+  if (force) {
+    const runningHealth = existing?.health ?? await getDaemonHealth(config.port);
+    if (runningHealth) {
+      const oldPort = runningHealth.port;
+      const oldPid = runningHealth.pid;
+      previousPid = oldPid;
+      if (
+        oldPort === config.port &&
+        Number.isInteger(oldPid) &&
+        oldPid > 1 &&
+        oldPid !== process.pid &&
+        oldPid === findListeningPid(oldPort)
+      ) {
+        try { process.kill(oldPid, 'SIGTERM'); } catch {}
+        const stopDeadline = Date.now() + 4000;
+        while (Date.now() < stopDeadline && (await getDaemonHealth(oldPort))) await sleep(120);
+        if (findListeningPid(oldPort) === oldPid) {
+          fail('无法停止正在运行的旧代理，请先手动执行 hfut-ai stop。');
+        }
+        clearState(config.dataDir, oldPid);
+      }
     }
   }
 
   if (daemon) {
-    const forwarded = args.filter((arg) => arg !== '--daemon' && arg !== '-d');
+    const forwarded = args.filter((arg) => arg !== '--daemon' && arg !== '-d' && arg !== '--force');
     const { child, logPath } = startDetached(config, ['start', ...forwarded]);
     const deadline = Date.now() + 30000;
     let health = null;
     while (Date.now() < deadline && !health) {
-      health = await probeHealth(config.port, 1000);
-      if (!health && child.exitCode != null) break;
-      if (!health) await sleep(300);
+      const probed = await probeHealth(config.port, 1000);
+      if (
+        probed &&
+        probed.target === normalizedTarget &&
+        probed.version === VERSION &&
+        probed.pid !== previousPid &&
+        (!child.pid || probed.pid === child.pid)
+      ) {
+        health = probed;
+        break;
+      }
+      if (child.exitCode != null) break;
+      await sleep(300);
     }
     if (!health) {
       fail(`后台启动失败，请查看日志：${logPath}`);
@@ -493,28 +551,62 @@ async function cmdStatus(args) {
 
 async function cmdUsage(args) {
   const config = loadConfig();
-  const opts = parsePortOnlyArgs('usage', args, config);
-  if (opts.help) {
-    printHelp();
-    return { shouldExit: true, code: 0 };
+  let port = config.port;
+  let portExplicit = false;
+  let json = false;
+  let apiKey = config.apiKey || null;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--help' || arg === '-h') {
+      printHelp();
+      return { shouldExit: true, code: 0 };
+    }
+    if (arg === '--json') {
+      json = true;
+      continue;
+    }
+    const portOpt = readOption(args, i, '--port') || readOption(args, i, '-p');
+    if (portOpt) {
+      port = parsePort(portOpt.value);
+      portExplicit = true;
+      i = portOpt.next;
+      continue;
+    }
+    const keyOpt = readOption(args, i, '--api-key');
+    if (keyOpt) {
+      apiKey = keyOpt.value.trim();
+      i = keyOpt.next;
+      continue;
+    }
+    fail(`未知的 usage 参数：${arg}`);
   }
   applyConfigEnv(config);
-  const found = await locateService(config, opts.portExplicit ? opts.port : null);
-  const port = found?.health?.port ?? opts.port;
-  const health = found?.health ?? await getDaemonHealth(port);
+  const found = await locateService(config, portExplicit ? port : null);
+  const activePort = found?.health?.port ?? port;
+  const health = found?.health ?? await getDaemonHealth(activePort);
   if (!health) {
     fail(
-      `本地 HFUT AI 代理未运行（127.0.0.1:${port}）。请先在 Magpie 中使用 HFUT AI，或运行 hfut-ai start。`
+      `本地 HFUT AI 代理未运行（127.0.0.1:${activePort}）。请先在 Magpie 中使用 HFUT AI，或运行 hfut-ai start。`
     );
   }
   if (!health.loggedIn) {
-    await fetch(`http://127.0.0.1:${port}/__hfut/open-login`, { method: 'POST' }).catch(() => {});
+    await fetch(`http://127.0.0.1:${activePort}/__hfut/open-login`, { method: 'POST' }).catch(() => {});
     fail('尚未登录学校统一认证，已在专用 Chrome 打开登录窗口，请登录后再运行 hfut-ai usage。');
   }
+  const fetchUsagePath = async (pathname) => {
+    try {
+      return await fetchLocalJson(activePort, pathname);
+    } catch (error) {
+      if (error.status === 401 && error.type !== 'webvpn_auth_required' && apiKey) {
+        return fetchLocalJson(activePort, pathname, { authorization: 'Bearer ' + apiKey });
+      }
+      throw error;
+    }
+  };
   const results = await Promise.allSettled([
-    fetchLocalJson(port, '/v2/billing/me'),
-    fetchLocalJson(port, '/v2/billing/me/usage-overview?days=30'),
-    fetchLocalJson(port, '/v2/my-models?page=-1'),
+    fetchUsagePath('/v2/billing/me'),
+    fetchUsagePath('/v2/billing/me/usage-overview?days=30'),
+    fetchUsagePath('/v2/my-models?page=-1'),
   ]);
   const [billing, overview, models] = results.map((item) =>
     item.status === 'fulfilled' ? item.value : null
@@ -529,7 +621,7 @@ async function cmdUsage(args) {
     const reason = results[0]?.reason?.message;
     if (reason) report.error = `今日额度暂时不可用：${reason}`;
   }
-  if (opts.json) {
+  if (json) {
     console.log(JSON.stringify(report, null, 2));
     return { shouldExit: true, code: 0 };
   }
@@ -729,9 +821,14 @@ async function cmdDoctor(args) {
       }
     }
   } else {
-    const listening = await probeHealth(config.port, 800);
-    if (listening) {
-      warn('端口上有其他服务', `${config.port} 返回内容不是 HFUT AI，请用 --port 换端口`);
+    const mismatched = await probeHealth(config.port, 800);
+    if (mismatched) {
+      warn(
+        '端口上的 HFUT AI 实例与当前配置不匹配',
+        `端口 ${config.port} 运行着 v${mismatched.version}（目标 ${mismatched.target}），请运行 hfut-ai stop 后重新启动`
+      );
+    } else if (findListeningPid(config.port)) {
+      warn('端口上有其他服务', `端口 ${config.port} 已被其他进程占用，请用 --port 或 config set port 换端口`);
     }
     check(false, '本地代理', `未运行，请运行 hfut-ai start --daemon 启动`);
   }
@@ -778,7 +875,7 @@ async function cmdLogs(args) {
     return { shouldExit: true, code: 0 };
   }
   const text = fs.readFileSync(logPath, 'utf8').split(/\r?\n/);
-  console.log(text.slice(-lines).join('\n'));
+  console.log(redactLogText(text.slice(-lines).join('\n')));
   return { shouldExit: true, code: 0 };
 }
 
@@ -814,7 +911,10 @@ async function cmdConfig(args) {
     writeConfigFile({ [key]: value }, { dataDir: config.dataDir });
     console.log(`${sub === 'unset' ? '已清除' : '已设置'} ${key}（写入 ${config.configFile}）`);
     if (['port', 'target', 'gateway', 'chromePath', 'bufferChat', 'webRecovery', 'maxConcurrency', 'loginHoldMs', 'watchdogMs'].includes(key)) {
-      console.log('此配置在下次启动代理时生效；如需立即生效，请运行 hfut-ai stop && hfut-ai start --daemon。');
+      const restartCmd = process.platform === 'win32'
+        ? 'hfut-ai stop; hfut-ai start --daemon'
+        : 'hfut-ai stop && hfut-ai start --daemon';
+      console.log(`此配置在下次启动代理时生效；如需立即生效，请运行 ${restartCmd}。`);
     }
     return { shouldExit: true, code: 0 };
   }
@@ -892,9 +992,15 @@ async function main() {
 
 main()
   .then((result) => {
-    if (result?.shouldExit) process.exit(result.code ?? 0);
+    if (result?.shouldExit) {
+      const code = result.code ?? 0;
+      process.exitCode = code;
+      setTimeout(() => process.exit(code), 50).unref();
+    }
   })
   .catch((error) => {
     console.error(error?.message || String(error));
-    process.exit(error?.exitCode || 1);
+    const code = error?.exitCode || 1;
+    process.exitCode = code;
+    setTimeout(() => process.exit(code), 50).unref();
   });

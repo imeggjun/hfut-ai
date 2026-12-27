@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { defaultDataDir } from './session.mjs';
+import { defaultDataDir } from './paths.mjs';
+import { applyConfigToEnv, loadConfig } from './config.mjs';
+import { isPidAlive, readState } from './state.mjs';
 
 
 const DEFAULT_PORT = 8787;
@@ -32,25 +34,47 @@ function sleepOrAbort(ms, signal) {
 }
 
 function resolveOptions(options = {}) {
-  const rawPort = options.port ?? process.env.HFUT_AI_PORT ?? process.env.HFUT_WEBVPN_PORT ?? DEFAULT_PORT;
-  const port = Number(rawPort);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error('HFUT AI 插件端口无效：需要 1-65535 之间的整数');
+  const overrides = {};
+  if (options.port !== undefined) overrides.port = options.port;
+  if (options.target !== undefined) overrides.target = options.target;
+  if (options.gateway !== undefined) overrides.gateway = options.gateway;
+  if (options.nodePath !== undefined) overrides.nodePath = options.nodePath;
+  if (options.chromePath !== undefined) overrides.chromePath = options.chromePath;
+  if (options.bufferChat !== undefined) overrides.bufferChat = options.bufferChat;
+  if (options.webRecovery !== undefined) overrides.webRecovery = options.webRecovery;
+  if (options.maxConcurrency !== undefined) overrides.maxConcurrency = options.maxConcurrency;
+  if (options.loginHoldMs !== undefined) overrides.loginHoldMs = options.loginHoldMs;
+  if (options.watchdogMs !== undefined) overrides.watchdogMs = options.watchdogMs;
+  if (options.logRequests !== undefined) overrides.logRequests = options.logRequests;
+
+  const config = loadConfig({ dataDir: options.dataDir, env: process.env, overrides });
+  let port = config.port;
+  const hasExplicitPort =
+    options.port !== undefined ||
+    Boolean(process.env.HFUT_AI_PORT) ||
+    Boolean(process.env.HFUT_WEBVPN_PORT);
+  if (!hasExplicitPort) {
+    const state = readState(config.dataDir);
+    if (
+      state &&
+      isPidAlive(state.pid) &&
+      state.target === config.target &&
+      state.version === PLUGIN_VERSION
+    ) {
+      port = state.port;
+    }
   }
-  let target = String(
-    options.target ?? process.env.HFUT_AI_TARGET ?? process.env.HFUT_WEBVPN_TARGET ?? DEFAULT_TARGET
-  );
-  target = new URL(target).href;
-  const gateway = options.gateway ?? process.env.HFUT_AI_GATEWAY ?? process.env.HFUT_WEBVPN_GATEWAY;
-  const configuredDataDir =
-    options.dataDir ?? process.env.HFUT_AI_DATA_DIR ?? process.env.HFUT_WEBVPN_DATA_DIR;
-  const dataDir = configuredDataDir || defaultDataDir();
-  return { port, target, gateway, dataDir, base: `http://127.0.0.1:${port}` };
+  return {
+    ...config,
+    port,
+    base: `http://127.0.0.1:${port}`,
+  };
 }
 
-function findNode(options = {}) {
+function findNode(options = {}, cfg = {}) {
   const candidates = [
     options.nodePath,
+    cfg.nodePath,
     process.env.HFUT_AI_NODE,
     process.env.HFUT_WEBVPN_NODE,
     /^node(?:\.exe)?$/i.test(path.basename(process.execPath)) && process.execPath,
@@ -123,13 +147,13 @@ export function createDaemon(options = {}) {
     if (health) return health;
     if (!starting) {
       starting = (async () => {
-        const node = findNode(options);
+        const node = findNode(options, cfg);
         const cli = findCli();
         fs.mkdirSync(cfg.dataDir, { recursive: true });
         const logPath = path.join(cfg.dataDir, 'daemon.log');
         const logFd = fs.openSync(logPath, 'a', 0o600);
-        const env = { ...process.env, HFUT_AI_DATA_DIR: cfg.dataDir, HFUT_AI_LAUNCHER: 'magpie' };
-        if (cfg.gateway) env.HFUT_AI_GATEWAY = cfg.gateway;
+        const env = applyConfigToEnv(cfg, process.env);
+        env.HFUT_AI_LAUNCHER = 'magpie';
         const args = [cli, 'start', '--target', cfg.target, '--port', String(cfg.port)];
         let child;
         try {

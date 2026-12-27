@@ -195,3 +195,122 @@ test('本地代理：loginHoldMs 挂起等待登录完成后继续，超时返�
     await proxy.close();
   }
 });
+
+test('本地代理：并发排队出队时 concurrency 计数准确，超大请求体返回 413', async () => {
+  const port = await freePort();
+  let releaseFirst;
+  let releaseSecond;
+  let calls = 0;
+  let seenHeaders = null;
+  const session = {
+    gateway: 'https://webvpn.example',
+    authState: { ok: true },
+    loginTask: null,
+    async startLoginWatcher() { return { ok: true }; },
+    async checkAuth() { return { ok: true }; },
+    toWebvpnUrl(url) { return url; },
+    async streamFetch({ headers, onHead, onChunk, onEnd }) {
+      calls += 1;
+      seenHeaders = headers;
+      if (calls === 1) await new Promise((resolve) => { releaseFirst = resolve; });
+      if (calls === 2) await new Promise((resolve) => { releaseSecond = resolve; });
+      onHead({ status: 200, headers: { 'content-type': 'application/json' } });
+      onChunk(Buffer.from('{"ok":true}'));
+      onEnd?.();
+      return { kind: 'ok', status: 200 };
+    },
+    markAuthRequired() {},
+    noteAuthSuccess() {},
+  };
+  const proxy = createLocalProxy({
+    session,
+    target: 'http://172.31.243.207/',
+    port,
+    maxConcurrency: 1,
+    maxRequestBytes: 64,
+    logRequests: false,
+    log: () => {},
+  });
+  await proxy.listen();
+  try {
+    const req1 = fetch(`http://127.0.0.1:${port}/v1/models`, {
+      headers: { 'x-hfut-session-id': 'sess-abc' },
+    });
+    const req2 = fetch(`http://127.0.0.1:${port}/v1/models`);
+    while (!releaseFirst) await new Promise((resolve) => setTimeout(resolve, 10));
+    const statusBefore = await (await fetch(`http://127.0.0.1:${port}/__hfut/status`)).json();
+    assert.equal(statusBefore.concurrency.active, 1);
+    assert.equal(statusBefore.concurrency.queued, 1);
+
+    releaseFirst();
+    await req1;
+    while (!releaseSecond) await new Promise((resolve) => setTimeout(resolve, 10));
+    const statusMid = await (await fetch(`http://127.0.0.1:${port}/__hfut/status`)).json();
+    assert.equal(statusMid.concurrency.active, 1, '队列出队后 active 应保持为 1');
+    assert.equal(statusMid.concurrency.queued, 0, '队列出队后 queued 应降为 0');
+    assert.equal(seenHeaders['x-hfut-session-id'], undefined, '内部会话头不能透传给上游');
+
+    releaseSecond();
+    await req2;
+
+    const tooLarge = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: 'x'.repeat(128),
+    });
+    assert.equal(tooLarge.status, 413);
+    assert.equal((await tooLarge.json()).error.type, 'request_too_large');
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('本地代理：会话中途过期时 loginHoldMs 挂起等待并在登录后自动重放', async () => {
+  const port = await freePort();
+  let fetchCount = 0;
+  let tokenVersion = 1;
+  const session = {
+    gateway: 'https://webvpn.example',
+    authState: { ok: true },
+    autoLoginPaused: false,
+    loginTask: null,
+    async startLoginWatcher() {
+      setTimeout(() => {
+        tokenVersion = 2;
+        session.authState.ok = true;
+      }, 250);
+      return { ok: true };
+    },
+    async checkAuth() { return { ok: session.authState.ok }; },
+    toWebvpnUrl(url) { return `${url}?v=${tokenVersion}`; },
+    async streamFetch({ url, onHead, onChunk, onEnd }) {
+      fetchCount += 1;
+      if (fetchCount === 1) return { kind: 'login' };
+      onHead({ status: 200, headers: { 'content-type': 'application/json' } });
+      onChunk(Buffer.from(JSON.stringify({ ok: true, url })));
+      onEnd?.();
+      return { kind: 'ok', status: 200 };
+    },
+    markAuthRequired() { session.authState.ok = false; },
+    noteAuthSuccess() { session.authState.ok = true; },
+  };
+  const proxy = createLocalProxy({
+    session,
+    target: 'http://172.31.243.207/',
+    port,
+    loginHoldMs: 1500,
+    logRequests: false,
+    log: () => {},
+  });
+  await proxy.listen();
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/v1/models`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.match(body.url, /\?v=2$/, '登录后应重新生成 Wengine URL');
+    assert.equal(fetchCount, 2);
+  } finally {
+    await proxy.close();
+  }
+});

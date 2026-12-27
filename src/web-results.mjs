@@ -37,8 +37,11 @@ export function createWebRecovery() {
     records.set(key, { recovered, expires: Date.now() + 3600000 });
     if (records.size > 256) records.delete(records.keys().next().value);
   }
-  return (request, authorization) => {
-    const { model, messages, prompt_cache_key: session } = request;
+  return (request, authorization, fallbackSession) => {
+    const { model, messages, prompt_cache_key } = request;
+    const session = typeof prompt_cache_key === 'string' && prompt_cache_key.trim()
+      ? prompt_cache_key
+      : fallbackSession;
     const scope = authorization && typeof session === 'string' && session.trim()
       ? digest([authorization, model, session]) : null;
     const copy = messages.slice();

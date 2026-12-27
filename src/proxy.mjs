@@ -23,6 +23,7 @@ const DROP_REQUEST_HEADERS = new Set([
   'origin',
   'referer',
   'content-length',
+  'x-hfut-session-id',
 ]);
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
@@ -133,6 +134,7 @@ export function createLocalProxy({
   log = console.log,
   logRequests = (process.env.HFUT_AI_LOG ?? process.env.HFUT_WEBVPN_LOG) !== '0',
   maxConcurrency = 4,
+  maxRequestBytes = 32 * 1024 * 1024,
   loginHoldMs = 0,
   watchdogMs = 0,
 } = {}) {
@@ -158,6 +160,8 @@ export function createLocalProxy({
       active += 1;
       entry.resolve(releaseSlot);
     }
+    concurrency.active = active;
+    concurrency.queued = waiting.length;
   }
   function releaseSlot() {
     active = Math.max(0, active - 1);
@@ -408,32 +412,37 @@ export function createLocalProxy({
     }
   });
 
+  async function waitForLoginHold(req, res, pathname) {
+    const holdMs = Number.isFinite(loginHoldMs) && loginHoldMs > 0 ? loginHoldMs : 0;
+    if (holdMs <= 0 || session.autoLoginPaused) return { held: false, recovered: false };
+    const deadline = Date.now() + holdMs;
+    while (Date.now() < deadline && !res.destroyed && !session.authState.ok && !session.autoLoginPaused) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    if (session.authState.ok && !res.destroyed) {
+      if (logRequests) {
+        log(`[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> 登录恢复后继续`);
+      }
+      return { held: true, recovered: true };
+    }
+    return { held: true, recovered: false };
+  }
+
   async function handleUpstream(req, res, { pathname, corsHeaders, started }) {
     // 会话尚未登录：打开登录窗口；可选挂起请求等待登录完成后继续。
     if (!session.authState.ok) {
       triggerLogin();
-      const holdMs = Number.isFinite(loginHoldMs) && loginHoldMs > 0 ? loginHoldMs : 0;
-      if (holdMs > 0 && !session.autoLoginPaused) {
-        const deadline = Date.now() + holdMs;
-        let waited = false;
-        while (Date.now() < deadline && !res.destroyed && !session.authState.ok && !session.autoLoginPaused) {
-          waited = true;
-          await new Promise((resolve) => setTimeout(resolve, 500));
-        }
-        if (session.authState.ok && !res.destroyed) {
-          if (logRequests) log(`[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> 登录恢复后继续`);
-        } else if (waited && !res.destroyed) {
+      const { held, recovered } = await waitForLoginHold(req, res, pathname);
+      if (!recovered) {
+        if (!res.destroyed) {
           authRequired(res, corsHeaders, authRequiredMessage());
-          if (logRequests) log(`[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> 401 (等待登录超时)`);
-          return;
-        }
-        if (res.destroyed || !session.authState.ok) return;
-      } else {
-        authRequired(res, corsHeaders, authRequiredMessage());
-        if (logRequests) {
-          log(
-            `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> 401 (等待登录)`
-          );
+          if (logRequests) {
+            log(
+              `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> 401 (${
+                held ? '等待登录超时' : '等待登录'
+              })`
+            );
+          }
         }
         return;
       }
@@ -470,8 +479,19 @@ export function createLocalProxy({
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       try {
         const chunks = [];
-        for await (const chunk of req) chunks.push(chunk);
-        body = chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0);
+        let bodySize = 0;
+        for await (const chunk of req) {
+          bodySize += chunk.length;
+          if (maxRequestBytes > 0 && bodySize > maxRequestBytes) {
+            if (!res.destroyed) {
+              sendJson(res, 413, errorBody('请求体超过代理大小限制', 'request_too_large'), corsHeaders);
+            }
+            req.resume();
+            return;
+          }
+          chunks.push(chunk);
+        }
+        body = chunks.length ? Buffer.concat(chunks, bodySize) : Buffer.alloc(0);
       } catch (error) {
         if (!res.destroyed) {
           sendJson(res, 400, errorBody('读取请求体失败：' + error.message, 'webvpn_bad_body'), corsHeaders);
@@ -480,6 +500,8 @@ export function createLocalProxy({
       }
     }
 
+    const rawSessionId = req.headers['x-hfut-session-id'];
+    const sessionId = typeof rawSessionId === 'string' && rawSessionId.trim() ? rawSessionId.trim() : null;
     const headers = {};
     for (const [key, value] of Object.entries(req.headers)) {
       const lower = key.toLowerCase();
@@ -517,13 +539,26 @@ export function createLocalProxy({
       );
     };
 
+    async function holdAndRefreshUrl() {
+      session.markAuthRequired();
+      triggerLogin();
+      const { recovered } = await waitForLoginHold(req, res, pathname);
+      if (!recovered || res.destroyed) return null;
+      try {
+        return session.toWebvpnUrl(targetUrl);
+      } catch {
+        return null;
+      }
+    }
+
     const options = { url: upstreamUrl, method: req.method, headers, body, signal: controller.signal };
     if (res.destroyed) return;
     if (bufferChat && req.method === 'POST' && /^\/v1\/chat\/completions\/?$/.test(pathname) &&
         !headers['content-encoding']) {
       const request = chatRequest(body);
       if (request) return chat.handle({
-        session, options, request, res, corsHeaders, sendJson, onChunk, log: logLine,
+        session, options, request, res, corsHeaders, sendJson, onChunk, log: logLine, sessionId,
+        holdLogin: loginHoldMs > 0 ? holdAndRefreshUrl : null,
         login() {
           session.markAuthRequired();
           triggerLogin();
@@ -533,11 +568,21 @@ export function createLocalProxy({
     }
 
     let result;
-    try {
-      result = await session.streamFetch({ ...options, onHead, onChunk });
-    } catch (error) {
-      streamError = error;
-      result = { kind: 'network-error', message: String(error.message || error) };
+    for (let loginAttempt = 0; loginAttempt < 2; loginAttempt += 1) {
+      try {
+        result = await session.streamFetch({ ...options, onHead, onChunk });
+      } catch (error) {
+        streamError = error;
+        result = { kind: 'network-error', message: String(error.message || error) };
+      }
+      if (result.kind === 'login' && !headSent && loginAttempt === 0 && loginHoldMs > 0) {
+        const refreshedUrl = await holdAndRefreshUrl();
+        if (refreshedUrl) {
+          options.url = refreshedUrl;
+          continue;
+        }
+      }
+      break;
     }
 
     if (result.kind === 'aborted') {

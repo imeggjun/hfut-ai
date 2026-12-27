@@ -50,7 +50,7 @@ export function createBufferedChat({
   const stats = { requests: 0, active: 0, completed: 0, failed: 0, cancelled: 0 };
   const recovery = { retries: 0, webRecovery, webRetries: 0, webRecovered: 0, inspectionStopped: 0 };
 
-  async function handle({ session, options, request, res, corsHeaders, sendJson, onChunk, login, log }) {
+  async function handle({ session, options, request, res, corsHeaders, sendJson, onChunk, login, holdLogin, sessionId, log }) {
     const { signal } = options;
     const stream = Boolean(request.stream);
     const headers = { ...options.headers, accept: 'application/json' };
@@ -76,20 +76,33 @@ export function createBufferedChat({
     stats.active++;
     let completed = false;
     let recovering = false;
+    let loginRetried = false;
+    let currentUrl = options.url;
     let attempt = 0;
     try {
-      const web = prepare?.(request, options.headers.authorization);
+      const web = prepare?.(request, options.headers.authorization, sessionId);
       const upstream = { ...request, stream: false, messages: web?.messages ?? request.messages };
       delete upstream.stream_options;
       delete upstream.prompt_cache_key;
       for (attempt = 1; attempt <= 3; attempt++) {
         signal.throwIfAborted();
         const result = await collect(session, {
-          ...options, headers, body: Buffer.from(JSON.stringify(upstream)),
+          ...options, url: currentUrl, headers, body: Buffer.from(JSON.stringify(upstream)),
         }, maxBytes);
         signal.throwIfAborted();
         const { status, reply, retryAfter } = result;
-        if (result.kind === 'login') return fail(401, 'webvpn_auth_required', login());
+        if (result.kind === 'login') {
+          if (!res.headersSent && holdLogin && !loginRetried) {
+            const refreshedUrl = await holdLogin();
+            if (refreshedUrl) {
+              currentUrl = refreshedUrl;
+              loginRetried = true;
+              attempt--;
+              continue;
+            }
+          }
+          return fail(401, 'webvpn_auth_required', login());
+        }
         if (result.kind === 'failed') return fail(502, 'webvpn_upstream_failed', '学校网关无法连接目标服务，请检查登录状态。');
         if (result.kind === 'aborted') return res.destroy();
         if (result.issue === 'oversized') return fail(502, 'response_too_large', '上游回复超过缓冲限制，请缩短输出。');
@@ -154,8 +167,11 @@ export function createBufferedChat({
         log(status || 502, 'attempt=' + attempt + ' retry_ms=' + wait + (recovering ? ' web_unavailable' : ''));
         await sleep(wait, signal);
       }
-    } catch {
-      if (!signal.aborted) fail(502, 'chat_proxy_error', '代理处理回复失败，请检查服务状态。');
+    } catch (error) {
+      if (!signal.aborted) {
+        log(502, 'chat_proxy_error: ' + String(error?.message || error).split('\n')[0]);
+        fail(502, 'chat_proxy_error', '代理处理回复失败，请检查服务状态。');
+      }
     } finally {
       clearInterval(beat);
       stats.active--;

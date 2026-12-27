@@ -1,7 +1,7 @@
 // 本地守护进程状态文件：让 CLI 与 Magpie 插件共享同一个代理实例。
 import fs from 'node:fs';
 import path from 'node:path';
-import { defaultDataDir } from './session.mjs';
+import { defaultDataDir } from './paths.mjs';
 
 export const STATE_FILE = 'daemon.json';
 
@@ -42,9 +42,14 @@ export function writeState(data, dataDir = defaultDataDir()) {
   };
   fs.mkdirSync(dataDir, { recursive: true });
   const file = statePath(dataDir);
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    throw error;
+  }
   return state;
 }
 
