@@ -8,21 +8,33 @@ import { DEFAULT_TARGET, gatewayBase, toWebvpnUrl, normalizeInputUrl } from './w
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const LOGIN_HASH = '#hfut-webvpn-engine';
 
+function envCI(env, name) {
+  const lower = name.toLowerCase();
+  const key = Object.keys(env).find((item) => item.toLowerCase() === lower);
+  return key ? env[key] : undefined;
+}
+
 export function defaultDataDir(env = process.env) {
   const configured = env.HFUT_AI_DATA_DIR || env.HFUT_WEBVPN_DATA_DIR;
   if (configured) return path.resolve(configured);
-  const preferred = path.join(os.homedir(), '.local', 'share', 'hfut-ai');
-  const legacy = path.join(os.homedir(), '.local', 'share', 'hfut-webvpn');
-  // 老用户已有登录会话时继续使用旧目录，避免升级后被迫重新登录。
-  if (fs.existsSync(preferred) || !fs.existsSync(legacy)) return preferred;
-  return legacy;
+  const legacy = path.join(os.homedir(), '.local', 'share', 'hfut-ai');
+  const older = path.join(os.homedir(), '.local', 'share', 'hfut-webvpn');
+  if (process.platform === 'darwin') {
+    const preferred = path.join(os.homedir(), 'Library', 'Application Support', 'hfut-ai');
+    // 老用户已有登录会话时继续使用旧目录，避免升级后被迫重新登录。
+    if (fs.existsSync(legacy)) return legacy;
+    if (fs.existsSync(older)) return older;
+    return preferred;
+  }
+  if (fs.existsSync(legacy) || !fs.existsSync(older)) return legacy;
+  return older;
 }
 
 export function findChrome(env = process.env) {
   const candidates = [
     env.HFUT_AI_CHROME_PATH,
     env.HFUT_WEBVPN_CHROME_PATH,
-    ...[env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA]
+    ...[envCI(env, 'ProgramFiles'), envCI(env, 'ProgramFiles(x86)'), envCI(env, 'LOCALAPPDATA')]
       .filter(Boolean).map(dir => path.join(dir, 'Google', 'Chrome', 'Application', 'chrome.exe')),
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     path.join(os.homedir(), 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
@@ -186,7 +198,34 @@ export class WebVpnSession {
   }
 
   _findChromePids() {
-    if (process.platform === 'win32') return []; // Windows 通过专用目录中的 DevToolsActivePort 重连。
+    if (process.platform === 'win32') {
+      try {
+        const marker = `--user-data-dir=${this.profileDir}`;
+        const escaped = marker.replace(/'/g, "''");
+        const ps = path.join(
+          process.env.SystemRoot || 'C:\\Windows',
+          'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'
+        );
+        const script =
+          "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='chromium.exe'\" | " +
+          `Where-Object { $_.CommandLine -and $_.CommandLine.Contains('${escaped}') } | ` +
+          'Select-Object -ExpandProperty ProcessId';
+        const result = spawnSync(ps, ['-NoProfile', '-NonInteractive', '-Command', script], {
+          encoding: 'utf8',
+          timeout: 8000,
+          windowsHide: true,
+        });
+        if (result.status !== 0 || !result.stdout) return [];
+        const pids = [];
+        for (const line of result.stdout.split(/\r?\n/)) {
+          const pid = Number(line.trim());
+          if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && !pids.includes(pid)) pids.push(pid);
+        }
+        return pids;
+      } catch {
+        return [];
+      }
+    }
     try {
       const result = spawnSync('/bin/ps', ['-axo', 'pid=,command='], {
         encoding: 'utf8',
@@ -220,7 +259,31 @@ export class WebVpnSession {
       const port = Number(fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0]);
       if (Number.isInteger(port) && port > 0 && port < 65536) ports.push(port);
     } catch {}
-    for (const pid of this._findChromePids()) {
+    const pids = this._findChromePids();
+    if (!pids.length) return ports;
+    const pidSet = new Set(pids);
+    if (process.platform === 'win32') {
+      try {
+        const netstat = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'netstat.exe');
+        const result = spawnSync(netstat, ['-ano', '-p', 'tcp'], {
+          encoding: 'utf8',
+          timeout: 3000,
+          windowsHide: true,
+        });
+        if (result.status === 0 && result.stdout) {
+          for (const row of result.stdout.split(/\r?\n/)) {
+            const parts = row.trim().split(/\s+/);
+            if (parts[0] !== 'TCP' || parts[3] !== 'LISTENING') continue;
+            const pid = Number(parts[4]);
+            if (!pidSet.has(pid)) continue;
+            const port = Number(parts[1].split(':').pop());
+            if (Number.isInteger(port) && port > 0 && port < 65536 && !ports.includes(port)) ports.push(port);
+          }
+        }
+      } catch {}
+      return ports;
+    }
+    for (const pid of pids) {
       try {
         const result = spawnSync(
           '/usr/sbin/lsof',
@@ -244,6 +307,21 @@ export class WebVpnSession {
   async _terminateStaleChromes() {
     const pids = this._findChromePids();
     if (!pids.length) return;
+    if (process.platform === 'win32') {
+      const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+      for (const pid of pids) {
+        try {
+          spawnSync(taskkill, ['/PID', String(pid), '/T', '/F'], {
+            stdio: 'ignore',
+            timeout: 5000,
+            windowsHide: true,
+          });
+        } catch {}
+      }
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && this._findChromePids().length) await sleep(150);
+      return;
+    }
     for (const pid of pids) {
       try {
         process.kill(pid, 'SIGTERM');

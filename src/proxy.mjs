@@ -84,8 +84,8 @@ function helperHtml() {
   <h1>HFUT AI 登录</h1>
   <p>HFUT AI 已经打开了专用的 Chrome 登录窗口，请在<b>那个窗口</b>里使用学校统一身份认证正常登录。</p>
   <p class="hint">本工具不会读取密码、不会自动填表，也不会读取你日常 Chrome 的 Cookie；登录态只保存在工具自己的 Chrome profile 中。</p>
-  <p class="hint">登录完成后这个登录窗口会自动关闭，本地代理继续在后台无窗口运行。若需要创建 API Key，请在 Magpie 里点「打开 AI4S 平台」临时打开平台窗口。</p>
-  <p><button id="open">打开 / 切回登录窗口</button></p>
+  <p class="hint">登录完成后这个登录窗口会自动关闭，本地代理继续在后台无窗口运行。若需要创建 API Key，可点下方按钮临时打开 AI4S 平台页面。</p>
+  <p><button id="open">打开 / 切回登录窗口</button> <button id="platform" style="background:#4e5969">打开 AI4S 平台</button></p>
   <div id="status" class="status">正在检查登录状态…</div>
 </main>
 <script>
@@ -94,6 +94,9 @@ async function openLogin() {
   try { await fetch('/__hfut/open-login', { method: 'POST' }); } catch {}
 }
 document.getElementById('open').addEventListener('click', openLogin);
+document.getElementById('platform').addEventListener('click', () => {
+  fetch('/__hfut/open-platform', { method: 'POST' }).catch(() => {});
+});
 openLogin();
 async function poll() {
   try {
@@ -129,6 +132,9 @@ export function createLocalProxy({
   chatOptions,
   log = console.log,
   logRequests = (process.env.HFUT_AI_LOG ?? process.env.HFUT_WEBVPN_LOG) !== '0',
+  maxConcurrency = 4,
+  loginHoldMs = 0,
+  watchdogMs = 0,
 } = {}) {
   const startedAt = Date.now();
   const chat = createBufferedChat(chatOptions);
@@ -138,6 +144,70 @@ export function createLocalProxy({
     '/__hfut/open-platform',
     '/login',
   ]);
+
+  const limit = Number.isInteger(maxConcurrency) && maxConcurrency > 0 ? maxConcurrency : 4;
+  let active = 0;
+  const waiting = [];
+  const concurrency = { active: 0, queued: 0, max: limit, total: 0 };
+  function pumpQueue() {
+    while (active < limit && waiting.length) {
+      const entry = waiting.shift();
+      if (entry.done) continue;
+      entry.done = true;
+      entry.cancel?.();
+      active += 1;
+      entry.resolve(releaseSlot);
+    }
+  }
+  function releaseSlot() {
+    active = Math.max(0, active - 1);
+    concurrency.active = active;
+    concurrency.queued = waiting.length;
+    pumpQueue();
+  }
+  function acquireSlot(signal) {
+    if (active < limit) {
+      active += 1;
+      concurrency.active = active;
+      concurrency.queued = waiting.length;
+      concurrency.total += 1;
+      return Promise.resolve(releaseSlot);
+    }
+    return new Promise((resolve, reject) => {
+      const entry = { done: false, cancel: null, resolve, reject };
+      const onAbort = () => {
+        if (entry.done) return;
+        entry.done = true;
+        const index = waiting.indexOf(entry);
+        if (index >= 0) waiting.splice(index, 1);
+        concurrency.queued = waiting.length;
+        reject(Object.assign(new Error('请求已取消'), { code: 'aborted' }));
+      };
+      if (signal?.aborted) return onAbort();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      entry.cancel = () => signal?.removeEventListener('abort', onAbort);
+      waiting.push(entry);
+      concurrency.queued = waiting.length;
+      concurrency.total += 1;
+    });
+  }
+
+  // 独立运行时浏览器可能被系统休眠/回收；自动恢复以免代理长期僵死。
+  let watchdog = null;
+  if (Number.isFinite(watchdogMs) && watchdogMs > 0 && typeof session.ensureBrowser === 'function') {
+    watchdog = setInterval(() => {
+      if (session.autoLoginPaused || session.loginFlowActive || session.switching) return;
+      if (session.browser?.isConnected?.()) return;
+      session
+        .ensureBrowser()
+        .then(() => session.checkAuth())
+        .then((state) => {
+          if (!state?.ok) triggerLogin();
+        })
+        .catch((error) => log(`浏览器自动恢复失败：${error.message}`));
+    }, watchdogMs);
+    watchdog.unref?.();
+  }
 
   function triggerLogin({ keepVisible = false, showPlatform = false, manual = false } = {}) {
     if (!manual && session.autoLoginPaused) return null;
@@ -264,6 +334,7 @@ export function createLocalProxy({
           version,
           bufferedChat: { enabled: bufferChat, ...chat.stats },
           recovery: chat.recovery,
+          concurrency: { ...concurrency },
           uptimeMs: Date.now() - startedAt,
         },
         corsHeaders
@@ -322,16 +393,50 @@ export function createLocalProxy({
       return;
     }
 
-    // 会话尚未登录：直接返回清楚的 401，并确保登录窗口被打开/切到前台。
+    const slotAbort = new AbortController();
+    res.once('close', () => slotAbort.abort());
+    let releaseSlot = null;
+    try {
+      releaseSlot = await acquireSlot(slotAbort.signal);
+    } catch {
+      return;
+    }
+    try {
+      await handleUpstream(req, res, { pathname, corsHeaders, started });
+    } finally {
+      releaseSlot();
+    }
+  });
+
+  async function handleUpstream(req, res, { pathname, corsHeaders, started }) {
+    // 会话尚未登录：打开登录窗口；可选挂起请求等待登录完成后继续。
     if (!session.authState.ok) {
       triggerLogin();
-      authRequired(res, corsHeaders, authRequiredMessage());
-      if (logRequests) {
-        log(
-          `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> 401 (等待登录)`
-        );
+      const holdMs = Number.isFinite(loginHoldMs) && loginHoldMs > 0 ? loginHoldMs : 0;
+      if (holdMs > 0 && !session.autoLoginPaused) {
+        const deadline = Date.now() + holdMs;
+        let waited = false;
+        while (Date.now() < deadline && !res.destroyed && !session.authState.ok && !session.autoLoginPaused) {
+          waited = true;
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+        if (session.authState.ok && !res.destroyed) {
+          if (logRequests) log(`[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> 登录恢复后继续`);
+        } else if (waited && !res.destroyed) {
+          authRequired(res, corsHeaders, authRequiredMessage());
+          if (logRequests) log(`[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> 401 (等待登录超时)`);
+          return;
+        }
+        if (res.destroyed || !session.authState.ok) return;
+      } else {
+        authRequired(res, corsHeaders, authRequiredMessage());
+        if (logRequests) {
+          log(
+            `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> 401 (等待登录)`
+          );
+        }
+        return;
       }
-      return;
     }
 
     let targetUrl;
@@ -489,7 +594,7 @@ export function createLocalProxy({
     if (!headSent) sendJson(res, 502, errorBody('未知的代理结果', 'webvpn_proxy_error'), corsHeaders);
     else if (!res.writableEnded) res.end();
     logLine(502, 'unknown result');
-  });
+  }
 
   server.on('connect', (_req, socket) => {
     socket.end(
@@ -520,6 +625,7 @@ export function createLocalProxy({
   }
 
   async function close() {
+    if (watchdog) clearInterval(watchdog);
     await new Promise((resolve) => {
       server.close(() => resolve());
       server.closeAllConnections?.();

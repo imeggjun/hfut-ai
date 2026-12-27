@@ -726,6 +726,67 @@ async function main() {
     assert.equal(modelsCold.status, 200);
     console.log('[14] stop 后重新启动：无需登录，直接以后台无窗口模式复用会话 ✓');
 
+    // 独立运行模式：状态文件自动发现 + 后台守护启动 + 独立 CLI 命令。
+    const stopBeforeDaemon = spawnSync(process.execPath, [cliPath, 'stop'], {
+      cwd: root,
+      env: { ...process.env, HFUT_AI_GATEWAY: gatewayUrl, HFUT_AI_DATA_DIR: dataDir },
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    assert.equal(stopBeforeDaemon.status, 0, stopBeforeDaemon.stderr || stopBeforeDaemon.stdout);
+    const daemonStart = spawnSync(
+      process.execPath,
+      [cliPath, 'start', '--daemon', '--target', TARGET, '--port', String(proxyPort)],
+      {
+        cwd: root,
+        env: { ...process.env, HFUT_AI_GATEWAY: gatewayUrl, HFUT_AI_DATA_DIR: dataDir },
+        encoding: 'utf8',
+        timeout: 40000,
+      }
+    );
+    assert.equal(daemonStart.status, 0, daemonStart.stderr || daemonStart.stdout);
+    assert.ok(daemonStart.stdout.includes('后台代理已启动'), daemonStart.stdout);
+    const discovered = await waitFor(
+      () => {
+        const result = spawnSync(process.execPath, [cliPath, 'status', '--json'], {
+          cwd: root,
+          env: { ...process.env, HFUT_AI_GATEWAY: gatewayUrl, HFUT_AI_DATA_DIR: dataDir },
+          encoding: 'utf8',
+          timeout: 15000,
+        });
+        if (result.status !== 0) return null;
+        const parsed = JSON.parse(result.stdout);
+        return parsed.loggedIn ? parsed : null;
+      },
+      { timeout: 15000, label: '独立模式状态自动发现（含登录态）' }
+    );
+    assert.equal(discovered.port, proxyPort);
+    assert.equal(discovered.launcher, 'standalone');
+    const modelsStandalone = await new Promise((resolve) => {
+      const child = spawn(process.execPath, [cliPath, 'models', '--api-key', 'local-test-key'], {
+        cwd: root,
+        env: { ...process.env, HFUT_AI_GATEWAY: gatewayUrl, HFUT_AI_DATA_DIR: dataDir },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => { stdout += String(chunk); });
+      child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+      const timer = setTimeout(() => { child.kill(); resolve({ status: null, stdout, stderr }); }, 15000);
+      child.on('exit', (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+    });
+    assert.equal(modelsStandalone.status, 0, modelsStandalone.stderr || modelsStandalone.stdout);
+    assert.ok(modelsStandalone.stdout.includes('DeepSeek-V4.1-Flash'), modelsStandalone.stdout);
+    const stopDaemon = spawnSync(process.execPath, [cliPath, 'stop'], {
+      cwd: root,
+      env: { ...process.env, HFUT_AI_GATEWAY: gatewayUrl, HFUT_AI_DATA_DIR: dataDir },
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    assert.equal(stopDaemon.status, 0, stopDaemon.stderr || stopDaemon.stdout);
+    assert.ok(stopDaemon.stdout.includes('已停止本地代理'), stopDaemon.stdout);
+    console.log('[15] 独立模式：--daemon、状态自动发现、status/models/stop 全部可用 ✓');
+
     console.log('\n全部模拟端到端检查通过。');
   } finally {
     if (cli?.child && cli.child.exitCode === null) await stopCli(cli.child);

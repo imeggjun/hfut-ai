@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { defaultDataDir } from './session.mjs';
 
 
 const DEFAULT_PORT = 8787;
@@ -43,12 +44,7 @@ function resolveOptions(options = {}) {
   const gateway = options.gateway ?? process.env.HFUT_AI_GATEWAY ?? process.env.HFUT_WEBVPN_GATEWAY;
   const configuredDataDir =
     options.dataDir ?? process.env.HFUT_AI_DATA_DIR ?? process.env.HFUT_WEBVPN_DATA_DIR;
-  let dataDir = configuredDataDir;
-  if (!dataDir) {
-    const preferred = path.join(os.homedir(), '.local', 'share', 'hfut-ai');
-    const legacy = path.join(os.homedir(), '.local', 'share', 'hfut-webvpn');
-    dataDir = fs.existsSync(preferred) || !fs.existsSync(legacy) ? preferred : legacy;
-  }
+  const dataDir = configuredDataDir || defaultDataDir();
   return { port, target, gateway, dataDir, base: `http://127.0.0.1:${port}` };
 }
 
@@ -59,7 +55,9 @@ function findNode(options = {}) {
     process.env.HFUT_WEBVPN_NODE,
     /^node(?:\.exe)?$/i.test(path.basename(process.execPath)) && process.execPath,
     globalThis.Bun?.which?.('node'),
-    ...[process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]
+    ...['ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA']
+      .map(name => Object.keys(process.env).find(key => key.toLowerCase() === name.toLowerCase()))
+      .map(key => key && process.env[key])
       .filter(Boolean).map(dir => path.join(dir, 'nodejs', 'node.exe')),
     '/opt/homebrew/bin/node',
     '/opt/homebrew/opt/node@22/bin/node',
@@ -130,7 +128,7 @@ export function createDaemon(options = {}) {
         fs.mkdirSync(cfg.dataDir, { recursive: true });
         const logPath = path.join(cfg.dataDir, 'daemon.log');
         const logFd = fs.openSync(logPath, 'a', 0o600);
-        const env = { ...process.env, HFUT_AI_DATA_DIR: cfg.dataDir };
+        const env = { ...process.env, HFUT_AI_DATA_DIR: cfg.dataDir, HFUT_AI_LAUNCHER: 'magpie' };
         if (cfg.gateway) env.HFUT_AI_GATEWAY = cfg.gateway;
         const args = [cli, 'start', '--target', cfg.target, '--port', String(cfg.port)];
         let child;

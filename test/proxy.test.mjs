@@ -103,3 +103,95 @@ test('本地代理：只接受本机同源页面，并支持打开平台与打�
     await proxy.close();
   }
 });
+
+test('本地代理：并发上限排队，不越过 maxConcurrency', async () => {
+  const port = await freePort();
+  const state = { active: 0, peak: 0 };
+  const session = {
+    gateway: 'https://webvpn.example',
+    authState: { ok: true },
+    loginTask: null,
+    async startLoginWatcher() { return { ok: true }; },
+    async checkAuth() { return { ok: true }; },
+    toWebvpnUrl(url) { return url; },
+    async streamFetch({ onHead, onChunk, onEnd }) {
+      state.active += 1;
+      state.peak = Math.max(state.peak, state.active);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      state.active -= 1;
+      onHead({ status: 200, headers: { 'content-type': 'application/json' } });
+      onChunk(Buffer.from('{"ok":true}'));
+      onEnd?.();
+      return { kind: 'ok', status: 200 };
+    },
+    markAuthRequired() {},
+    noteAuthSuccess() {},
+  };
+  const proxy = createLocalProxy({
+    session,
+    target: 'http://172.31.243.207/',
+    port,
+    maxConcurrency: 1,
+    logRequests: false,
+    log: () => {},
+  });
+  await proxy.listen();
+  try {
+    const results = await Promise.all(
+      [1, 2, 3].map(() => fetch(`http://127.0.0.1:${port}/v1/models`).then((res) => res.status))
+    );
+    assert.deepEqual(results, [200, 200, 200]);
+    assert.equal(state.peak, 1);
+    const status = await (await fetch(`http://127.0.0.1:${port}/__hfut/status`)).json();
+    assert.equal(status.concurrency.max, 1);
+    assert.equal(status.concurrency.active, 0);
+    assert.equal(status.concurrency.queued, 0);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('本地代理：loginHoldMs 挂起等待登录完成后继续，超时返回 401', async () => {
+  const port = await freePort();
+  const session = {
+    gateway: 'https://webvpn.example',
+    authState: { ok: false },
+    autoLoginPaused: false,
+    loginTask: null,
+    async startLoginWatcher() { return { ok: true }; },
+    async checkAuth() { return { ok: session.authState.ok }; },
+    toWebvpnUrl(url) { return url; },
+    async streamFetch({ onHead, onChunk, onEnd }) {
+      onHead({ status: 200, headers: { 'content-type': 'application/json' } });
+      onChunk(Buffer.from('{"ok":true}'));
+      onEnd?.();
+      return { kind: 'ok', status: 200 };
+    },
+    markAuthRequired() {},
+    noteAuthSuccess() {},
+  };
+  const proxy = createLocalProxy({
+    session,
+    target: 'http://172.31.243.207/',
+    port,
+    loginHoldMs: 1500,
+    logRequests: false,
+    log: () => {},
+  });
+  await proxy.listen();
+  try {
+    const pending = fetch(`http://127.0.0.1:${port}/v1/models`);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    session.authState.ok = true;
+    const res = await pending;
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).ok, true);
+
+    session.authState.ok = false;
+    const expired = await fetch(`http://127.0.0.1:${port}/v1/models`);
+    assert.equal(expired.status, 401);
+    assert.equal((await expired.json()).error.type, 'webvpn_auth_required');
+  } finally {
+    await proxy.close();
+  }
+});
