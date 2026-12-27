@@ -70,8 +70,16 @@ test('用量报告：每日 Token 额度、今日请求、近 30 天与分模型
   assert.equal(daily.amount, 928);
   assert.equal(daily.limit, 100_000_000);
   assert.ok(Math.abs(daily.used - 0.000928) < 1e-9);
-  assert.equal(daily.startsAt, '2026-12-25T00:00:00.000Z');
-  assert.equal(daily.resetsAt, '2026-12-26T00:00:00.000Z');
+  assert.equal(daily.startsAt, '2026-12-24T16:00:00.000Z');
+  assert.equal(daily.resetsAt, '2026-12-25T16:00:00.000Z');
+  assert.equal(
+    new Date(daily.startsAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }),
+    '2026/12/25 00:00:00'
+  );
+  assert.equal(
+    new Date(daily.resetsAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }),
+    '2026/12/26 00:00:00'
+  );
   assert.equal(daily.span, 86_400);
   assert.equal(daily.display, '已用 928 / 1 亿 Token · 还剩 9999.9 万');
   assert.equal(requests.display, '已用 5 次');

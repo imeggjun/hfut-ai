@@ -354,7 +354,7 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
     assert.equal(usage.windows[0].amount, 928);
     assert.equal(usage.windows[0].limit, 100000000);
     assert.ok(usage.windows[0].used > 0.0009 && usage.windows[0].used < 0.001);
-    assert.equal(usage.windows[0].resetsAt, '2026-12-26T00:00:00.000Z');
+    assert.equal(usage.windows[0].resetsAt, '2026-12-25T16:00:00.000Z');
     assert.ok(usage.windows[0].display.includes('还剩 9999.9 万'));
     assert.equal(usage.windows[1].aside, true);
     assert.equal(

@@ -542,7 +542,7 @@ async function cmdUsage(args) {
         .filter(Boolean)
         .join('：');
     const reset = window.resetsAt
-      ? `（${new Date(window.resetsAt).toLocaleString('zh-CN', { hour12: false })} 重置）`
+      ? `（${new Date(window.resetsAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })} 重置）`
       : '';
     console.log(`- ${window.name}：${text}${reset}`);
   }

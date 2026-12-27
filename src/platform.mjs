@@ -33,10 +33,11 @@ export function formatCompactNumber(value) {
   return groupedInteger(number);
 }
 
+// AI4S 平台按北京时间结算每日额度，usage_day 是北京时间的自然日。
 function dayWindow(usageDay) {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(usageDay || ''));
   if (!match) return {};
-  const start = new Date(`${usageDay}T00:00:00.000Z`);
+  const start = new Date(`${match[1]}-${match[2]}-${match[3]}T00:00:00.000+08:00`);
   if (Number.isNaN(start.getTime())) return {};
   return {
     startsAt: start.toISOString(),
