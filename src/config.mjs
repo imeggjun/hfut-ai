@@ -2,7 +2,7 @@
 // 优先级：命令行覆盖 > 环境变量 > dataDir/config.json > 内置默认值。
 import fs from 'node:fs';
 import path from 'node:path';
-import { defaultDataDir } from './session.mjs';
+import { defaultDataDir } from './paths.mjs';
 import { DEFAULT_PORT, DEFAULT_TARGET, normalizeInputUrl } from './wengine.mjs';
 
 export const CONFIG_FILE = 'config.json';
@@ -96,9 +96,14 @@ export function writeConfigFile(patch, { dataDir = defaultDataDir() } = {}) {
   }
   fs.mkdirSync(dataDir, { recursive: true });
   const file = configPath(dataDir);
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    throw error;
+  }
   return next;
 }
 

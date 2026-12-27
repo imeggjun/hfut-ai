@@ -213,6 +213,7 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
     assert.equal(models['Mock-New-Model'].api.id, 'Mock-New-Model');
     assert.equal(models['Mock-New-Model'].api.url, `${base}/v1`);
     assert.equal(models['Mock-New-Model'].name, 'Mock New Model');
+    assert.equal(models['Mock-New-Model'].capabilities.toolcall, true);
     assert.deepEqual(models['Mock-New-Model'].limit, { context: 65536, output: 16384 });
     for (const id of ['GLM-5.3', 'DeepSeek-V4.1-Flash']) {
       assert.deepEqual(models[id].limit, provider.models[id].limit);
@@ -323,9 +324,15 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
       mock.state.loggedIn = true;
     }, 250);
     const keyResult = await keyLogin;
-    assert.deepEqual(keyResult, { type: 'success', key: TEST_API_KEY, accountId: PROVIDER_ID });
+    assert.equal(keyResult.type, 'success');
+    assert.equal(keyResult.key, TEST_API_KEY);
+    assert.match(keyResult.accountId, /^hfut-ai-[0-9a-f]{8}$/);
+    assert.equal(keyResult.accountId.includes(TEST_API_KEY), false);
+    const secondKeyResult = await apiMethod.authorize({ apiKey: 'unit-test-second-key' }, { signal: new AbortController().signal });
+    assert.equal(secondKeyResult.type, 'success');
+    assert.notEqual(secondKeyResult.accountId, keyResult.accountId, '不同 API Key 应生成不同 accountId 以支持多账号');
     assert.ok(mock.state.openLoginCalls > openCallsBefore);
-    assert.equal(mock.state.lastAuthorization, `Bearer ${TEST_API_KEY}`);
+    assert.equal(mock.state.lastAuthorization, 'Bearer unit-test-second-key');
 
     mock.state.rejectKey = true;
     const badKey = await apiMethod.authorize({ apiKey: TEST_BAD_KEY }, { signal: new AbortController().signal });
@@ -399,7 +406,7 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
       { asked: true }
     );
     assert.match(expiredUsage.error, /学校登录/);
-    assert.equal(expiredUsage.signIn, undefined);
+    assert.equal(expiredUsage.signIn, 'kept', '学校会话过期不应标记 API Key 为 expired');
     assert.equal(expiredUsage.windows.length, 0);
     mock.state.usageUnauthorized = false;
 
@@ -427,7 +434,18 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
     const loginCallsBeforeAction = mock.state.openLoginCalls;
     const loginAction = await hooks.auth.action(null, provider, { id: 'open-login' });
     assert.ok(loginAction.message.includes('登录窗口'));
+    assert.ok(loginAction.messages?.en);
     assert.ok(mock.state.openLoginCalls > loginCallsBeforeAction);
+
+    // keysUrl 与 chat.headers 钩子符合 Magpie 规范
+    assert.equal(hooks.auth.keysUrl, 'https://one.hfut.edu.cn/');
+    assert.equal(provider.keysUrl, 'https://one.hfut.edu.cn/');
+    const chatOut = { headers: {} };
+    await hooks['chat.headers']({ model: { providerID: PROVIDER_ID }, sessionID: 'sess-123' }, chatOut);
+    assert.equal(chatOut.headers['x-hfut-session-id'], 'sess-123');
+    const otherOut = { headers: {} };
+    await hooks['chat.headers']({ model: { providerID: 'other' }, sessionID: 'sess-123' }, otherOut);
+    assert.equal(otherOut.headers['x-hfut-session-id'], undefined);
   } finally {
     await new Promise((resolve) => mock.server.close(resolve));
   }

@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { modelIds, modelLimits } from './models.mjs';
 import { createDaemon } from './daemon.mjs';
 import { buildUsageReport } from './platform.mjs';
 
 const ID = 'hfut-ai';
+const KEYS_URL = 'https://one.hfut.edu.cn/';
 const PLACEHOLDER_KEY = 'local-browser-session';
 const SDK = '@ai-sdk/openai-compatible';
 const KEY_REQUIRED = '请在 HFUT AI 插件中填写 AI4S API Key。学校登录完成后仍需要密钥。';
@@ -24,14 +26,26 @@ function safeLabel(value, key) {
     !/(?:sk|pk|rk)-[A-Za-z0-9_-]{6,}|bearer\s|basic\s|[\x00-\x1f]/i.test(value);
 }
 
-function modelMap(items, key, base) {
+function accountIdForKey(key) {
+  return `${ID}-${createHash('sha256').update(key).digest('hex').slice(0, 8)}`;
+}
+
+function modelMap(items, key, base, existingModels = {}) {
   const models = {};
   for (const item of items) {
     const id = item?.id ?? item?.name;
     if (!safeLabel(id, key) || !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(id) || Object.hasOwn(Object.prototype, id)) continue;
     const name = item.name || item.display_name;
+    const existing = existingModels && Object.hasOwn(existingModels, id) ? existingModels[id] : null;
     models[id] = {
-      id, name: safeLabel(name, key) ? name : id, tool_call: true,
+      ...(existing && typeof existing === 'object' ? existing : {}),
+      id,
+      name: safeLabel(name, key) ? name : id,
+      tool_call: true,
+      capabilities: {
+        ...(existing?.capabilities && typeof existing.capabilities === 'object' ? existing.capabilities : {}),
+        toolcall: true,
+      },
       api: { id, url: base + '/v1', npm: SDK },
       limit: modelLimits(id, item),
     };
@@ -51,8 +65,8 @@ async function checkAuth(response) {
 async function server(input, options) {
   const { base, getHealth, ensureDaemon, waitForLoggedIn } = createDaemon(options);
   const actions = input?.magpie?.cardActions ? { actions: [
-    { id: 'open-platform', label: '打开 AI4S 平台' },
-    { id: 'open-login', label: '切换登录窗口' },
+    { id: 'open-platform', label: '打开 AI4S 平台', labels: { zh: '打开 AI4S 平台', en: 'Open AI4S Platform' } },
+    { id: 'open-login', label: '切换登录窗口', labels: { zh: '切换登录窗口', en: 'Open Sign-In Window' } },
   ] } : {};
   const pending = new Map();
 
@@ -72,11 +86,11 @@ async function server(input, options) {
     catch { throw new Error('平台未返回有效 JSON，请检查学校登录状态。'); }
   }
 
-  async function listModels(key, signal) {
+  async function listModels(key, signal, existingModels) {
     const body = await json(await request('/v1/models', { key, signal }));
     const items = body?.data ?? body?.models;
     if (!Array.isArray(items)) throw new Error('AI4S 模型列表格式异常。');
-    return modelMap(items, key, base);
+    return modelMap(items, key, base, existingModels);
   }
 
   async function login(signal) {
@@ -99,7 +113,7 @@ async function server(input, options) {
         await listModels(key, signal);
       }
       signal?.throwIfAborted();
-      return { type: 'success', key, accountId: ID };
+      return { type: 'success', key, accountId: accountIdForKey(key) };
     } catch (error) {
       return { type: 'failed', error: signal?.aborted ? '登录已取消。' : error.message };
     }
@@ -128,12 +142,17 @@ async function server(input, options) {
   }
 
   async function usage(getAuth, _provider, { signal, asked } = {}) {
-    const unavailable = error => ({ error, windows: [], ...actions });
+    const unavailable = (error, signIn) => ({
+      error,
+      windows: [],
+      ...(signIn ? { signIn } : {}),
+      ...actions,
+    });
     try {
       const key = readKey(await getAuth());
       const health = await (asked ? ensureDaemon() : getHealth());
-      if (!health) return unavailable('本地代理尚未启动，请先使用模型。');
-      if (!health.loggedIn) return unavailable(SCHOOL_LOGIN);
+      if (!health) return unavailable('本地代理尚未启动，请先使用模型。', 'kept');
+      if (!health.loggedIn) return unavailable(SCHOOL_LOGIN, 'kept');
       async function read(path) {
         let res = await request(path, { signal });
         if (res.status === 401) {
@@ -154,30 +173,41 @@ async function server(input, options) {
       return { ...report, ...actions };
     } catch (error) {
       signal?.throwIfAborted();
-      return { ...unavailable(error.message), ...(error.signIn ? { signIn: error.signIn } : {}) };
+      const signIn = error.signIn ?? (error.school ? 'kept' : undefined);
+      return unavailable(error.message, signIn);
     }
   }
 
-  async function action(_getAuth, _provider, { id } = {}) {
+  async function action(_getAuth, _provider, { id, signal } = {}) {
     if (!['open-login', 'open-platform'].includes(id)) throw new Error('未知操作');
     await ensureDaemon();
-    const result = await json(await request('/__hfut/' + id, { method: 'POST' }));
-    return { message: id === 'open-login' || result.loginRequired
-      ? '请在学校登录窗口完成认证。' : '已请求打开 AI4S 平台。' };
+    const result = await json(await request('/__hfut/' + id, { method: 'POST', signal }));
+    const needsLogin = id === 'open-login' || result.loginRequired;
+    return {
+      message: needsLogin ? '请在学校登录窗口完成认证。' : '已请求打开 AI4S 平台。',
+      messages: needsLogin
+        ? { zh: '请在学校登录窗口完成认证。', en: 'Please finish university sign-in in the Chrome window.' }
+        : { zh: '已请求打开 AI4S 平台。', en: 'Requested to open the AI4S platform.' },
+    };
   }
 
   return {
     async config(config) {
       config.provider ??= {};
       config.provider[ID] ??= {
-        name: 'HFUT AI', npm: SDK, api: base + '/v1',
+        name: 'HFUT AI', npm: SDK, api: base + '/v1', keysUrl: KEYS_URL,
         models: Object.fromEntries(modelIds.map(name => [name, {
           name, limit: modelLimits(name), tool_call: true,
         }])),
       };
     },
+    async 'chat.headers'(chatInput, output) {
+      if (chatInput?.model?.providerID === ID && typeof chatInput?.sessionID === 'string' && chatInput.sessionID.trim()) {
+        output.headers['x-hfut-session-id'] = chatInput.sessionID.trim();
+      }
+    },
     auth: {
-      provider: ID, loader, usage, action,
+      provider: ID, keysUrl: KEYS_URL, loader, usage, action,
       methods: [{
         type: 'api', label: '填写 AI4S API Key',
         prompts: [{ type: 'password', key: 'apiKey', message: 'AI4S API Key',
@@ -187,11 +217,14 @@ async function server(input, options) {
     },
     provider: {
       id: ID,
-      async models(_provider, { auth } = {}) {
+      async models(provider, { auth } = {}) {
         if (!auth) return {};
         const key = readKey(auth);
         if (!pending.has(key)) {
-          pending.set(key, ensureDaemon().then(() => listModels(key)).finally(() => pending.delete(key)));
+          pending.set(
+            key,
+            ensureDaemon().then(() => listModels(key, undefined, provider?.models)).finally(() => pending.delete(key))
+          );
         }
         return pending.get(key);
       },

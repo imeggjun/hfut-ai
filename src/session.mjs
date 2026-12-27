@@ -1,50 +1,14 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { chromium } from 'playwright-core';
+import { defaultDataDir, findChrome, findLsof } from './paths.mjs';
 import { DEFAULT_TARGET, gatewayBase, toWebvpnUrl, normalizeInputUrl } from './wengine.mjs';
+
+export { defaultDataDir, findChrome };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const LOGIN_HASH = '#hfut-webvpn-engine';
-
-function envCI(env, name) {
-  const lower = name.toLowerCase();
-  const key = Object.keys(env).find((item) => item.toLowerCase() === lower);
-  return key ? env[key] : undefined;
-}
-
-export function defaultDataDir(env = process.env) {
-  const configured = env.HFUT_AI_DATA_DIR || env.HFUT_WEBVPN_DATA_DIR;
-  if (configured) return path.resolve(configured);
-  const legacy = path.join(os.homedir(), '.local', 'share', 'hfut-ai');
-  const older = path.join(os.homedir(), '.local', 'share', 'hfut-webvpn');
-  if (process.platform === 'darwin') {
-    const preferred = path.join(os.homedir(), 'Library', 'Application Support', 'hfut-ai');
-    // 老用户已有登录会话时继续使用旧目录，避免升级后被迫重新登录。
-    if (fs.existsSync(legacy)) return legacy;
-    if (fs.existsSync(older)) return older;
-    return preferred;
-  }
-  if (fs.existsSync(legacy) || !fs.existsSync(older)) return legacy;
-  return older;
-}
-
-export function findChrome(env = process.env) {
-  const candidates = [
-    env.HFUT_AI_CHROME_PATH,
-    env.HFUT_WEBVPN_CHROME_PATH,
-    ...[envCI(env, 'ProgramFiles'), envCI(env, 'ProgramFiles(x86)'), envCI(env, 'LOCALAPPDATA')]
-      .filter(Boolean).map(dir => path.join(dir, 'Google', 'Chrome', 'Application', 'chrome.exe')),
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    path.join(os.homedir(), 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  throw new Error('找不到 Google Chrome。请安装 Chrome，或用 HFUT_AI_CHROME_PATH 指定可执行文件路径。');
-}
 
 // 在页面内执行：fetch 使用页面所在源（webvpn.hfut.edu.cn）的 Cookie，并把响应流按块回传。
 async function pageFetchAndStream(payload) {
@@ -180,6 +144,7 @@ export class WebVpnSession {
     this._bindingContext = null;
     this._bindingReady = null;
     this._engineCreating = null;
+    this._launching = null;
     this._modeSwitch = null;
     this._cdpPort = null;
     this._pageRequests = new Map();
@@ -286,7 +251,7 @@ export class WebVpnSession {
     for (const pid of pids) {
       try {
         const result = spawnSync(
-          '/usr/sbin/lsof',
+          findLsof(),
           ['-nP', '-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN', '-Fn'],
           { encoding: 'utf8', timeout: 2000 }
         );
@@ -425,15 +390,24 @@ export class WebVpnSession {
   async ensureBrowser({ visible = false } = {}) {
     const wantVisible = Boolean(visible) && !this.forceHeadless;
     if (this._modeSwitch) await this._modeSwitch.catch(() => {});
+    if (this._launching) await this._launching.catch(() => {});
     if (this.browser && this.browser.isConnected() && this.context) {
       if (!wantVisible || !this.headless) return;
       return this._switchBrowserMode({ visible: true });
     }
-    if (await this.tryConnectExisting()) {
-      if (!wantVisible || !this.headless) return;
+    const task = (async () => {
+      if (await this.tryConnectExisting()) return;
+      await this._launchChrome({ visible: wantVisible });
+    })();
+    this._launching = task;
+    try {
+      await task;
+    } finally {
+      if (this._launching === task) this._launching = null;
+    }
+    if (wantVisible && this.headless) {
       return this._switchBrowserMode({ visible: true });
     }
-    await this._launchChrome({ visible: wantVisible });
   }
 
   async _switchBrowserMode({ visible = false } = {}) {

@@ -54,10 +54,12 @@
       "en": "Sign in to the university AI4S platform in a browser window and use its official models from Magpie."
     },
     "maxConcurrency": 4,
-    "providers": {
-      "hfut-ai": {
-        "localFolder": true
-      }
+    "options": {
+      "port": 8787,
+      "bufferChat": true,
+      "webRecovery": false,
+      "maxConcurrency": 4,
+      "loginHoldMs": 0
     }
   }
 }
