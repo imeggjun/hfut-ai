@@ -25,8 +25,7 @@ import {
   writeState,
 } from '../src/state.mjs';
 import { DEFAULT_PORT, DEFAULT_TARGET, gatewayBase, normalizeInputUrl } from '../src/wengine.mjs';
-
-const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+import { VERSION } from '../src/version.mjs';
 const CLI_PATH = fileURLToPath(import.meta.url);
 
 function fail(message, code = 1) {

@@ -8,15 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { defaultDataDir } from './paths.mjs';
 import { applyConfigToEnv, loadConfig } from './config.mjs';
 import { isPidAlive, readState } from './state.mjs';
-
-
-const DEFAULT_PORT = 8787;
-const DEFAULT_TARGET = 'http://172.31.243.207';
-const PLUGIN_VERSION = JSON.parse(
-  fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')
-).version;
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+import { VERSION as PLUGIN_VERSION } from './version.mjs';
+import { sleep } from './util.mjs';
 
 function sleepOrAbort(ms, signal) {
   return new Promise((resolve) => {

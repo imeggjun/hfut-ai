@@ -1,12 +1,8 @@
-import fs from 'node:fs';
 import http from 'node:http';
 import { chatRequest } from './chat-format.mjs';
 import { createBufferedChat } from './buffered-chat.mjs';
 import { joinTargetUrl } from './wengine.mjs';
-
-const PACKAGE_VERSION = JSON.parse(
-  fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')
-).version;
+import { VERSION as PACKAGE_VERSION } from './version.mjs';
 
 const HOP_BY_HOP = new Set([
   'connection',
@@ -142,8 +138,15 @@ export function createLocalProxy({
   maxRequestBytes = 32 * 1024 * 1024,
   loginHoldMs = 0,
   watchdogMs = 0,
+  loginCooldownMs = 60 * 1000,
+  authLogIntervalMs = 30 * 1000,
+  pauseProbeMs = Math.max(watchdogMs * 10, 5 * 60 * 1000),
 } = {}) {
   const startedAt = Date.now();
+  let loginCooldownUntil = 0;
+  let lastAuthLogAt = 0;
+  let suppressedAuthLogs = 0;
+  let lastPauseProbeAt = 0;
   const chat = createBufferedChat(chatOptions);
   const reservedPaths = new Set([
     '/__hfut/status',
@@ -203,10 +206,24 @@ export function createLocalProxy({
 
   // 独立运行时浏览器可能被系统休眠/回收；自动恢复以免代理长期僵死。
   let watchdog = null;
-  if (Number.isFinite(watchdogMs) && watchdogMs > 0 && typeof session.ensureBrowser === 'function') {
+  if (Number.isFinite(watchdogMs) && watchdogMs > 0 &&
+      (typeof session.ensureBrowser === 'function' || typeof session.checkAuth === 'function')) {
     watchdog = setInterval(() => {
-      if (session.autoLoginPaused || session.loginFlowActive || session.switching) return;
-      if (session.browser?.isConnected?.()) return;
+      if (session.loginFlowActive || session.switching) return;
+      if (session.autoLoginPaused) {
+        // 用户可能已在保留的浏览器窗口中补登录：低频探测并自动解除暂停，绝不主动弹窗或重启浏览器。
+        if (!session.browser?.isConnected?.() || typeof session.checkAuth !== 'function' ||
+            Date.now() - lastPauseProbeAt < pauseProbeMs) return;
+        lastPauseProbeAt = Date.now();
+        Promise.resolve()
+          .then(() => session.checkAuth())
+          .then((state) => {
+            if (state?.ok) session.noteAuthSuccess?.();
+          })
+          .catch(() => {});
+        return;
+      }
+      if (typeof session.ensureBrowser !== 'function' || session.browser?.isConnected?.()) return;
       session
         .ensureBrowser()
         .then(() => session.checkAuth())
@@ -219,21 +236,24 @@ export function createLocalProxy({
   }
 
   function triggerLogin({ keepVisible = false, showPlatform = false, manual = false } = {}) {
-    if (!manual && session.autoLoginPaused) return null;
-    return session
-      .startLoginWatcher({
-        quiet: false,
-        timeoutMs: 10 * 60 * 1000,
-        keepVisible,
-        navigateToTarget: showPlatform,
-        manual,
-      })
-      .catch((error) => log(`登录流程中断：${error.message}`));
+    if (!manual && (session.autoLoginPaused || Date.now() < loginCooldownUntil)) return null;
+    const task = session.startLoginWatcher({
+      quiet: false,
+      timeoutMs: 10 * 60 * 1000,
+      keepVisible,
+      navigateToTarget: showPlatform,
+      manual,
+    });
+    if (!task) return null;
+    return Promise.resolve(task).catch((error) => {
+      log(`登录流程中断：${error.message}`);
+      if (!manual) loginCooldownUntil = Date.now() + loginCooldownMs;
+    });
   }
 
   function authRequiredMessage() {
     if (session.autoLoginPaused) {
-      return '登录窗口已关闭，自动弹出已暂停。请在 Magpie 的 HFUT AI 插件中重新登录，或运行 hfut-ai open 重新打开登录窗口。';
+      return '登录窗口已关闭，自动弹出已暂停。请在 Magpie 的 HFUT AI 卡片点击「切换登录窗口」，或运行 hfut-ai open 重新打开登录窗口。';
     }
     return undefined;
   }
@@ -266,6 +286,22 @@ export function createLocalProxy({
         'webvpn_auth_required'
       ),
       corsHeaders
+    );
+  }
+
+  // 登录失效时并发请求会集中返回 401；按时间窗合并日志，保留首条与抑制数量，避免一周刷出上万行。
+  function logAuthRequired(req, res, pathname, note) {
+    if (!logRequests || res.destroyed) return;
+    const now = Date.now();
+    if (now - lastAuthLogAt < authLogIntervalMs) {
+      suppressedAuthLogs += 1;
+      return;
+    }
+    const suppressed = suppressedAuthLogs ? `，已抑制 ${suppressedAuthLogs} 条同类日志` : '';
+    suppressedAuthLogs = 0;
+    lastAuthLogAt = now;
+    log(
+      `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> 401 (${note}${suppressed})`
     );
   }
 
@@ -441,13 +477,7 @@ export function createLocalProxy({
       if (!recovered) {
         if (!res.destroyed) {
           authRequired(res, corsHeaders, authRequiredMessage());
-          if (logRequests) {
-            log(
-              `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${req.method} ${pathname} -> 401 (${
-                held ? '等待登录超时' : '等待登录'
-              })`
-            );
-          }
+          logAuthRequired(req, res, pathname, held ? '等待登录超时' : '等待登录');
         }
         return;
       }
@@ -600,7 +630,7 @@ export function createLocalProxy({
       triggerLogin();
       if (!headSent) authRequired(res, corsHeaders, authRequiredMessage());
       else if (!res.writableEnded) res.end();
-      logLine(401, '登录失效，已弹出登录窗口');
+      logAuthRequired(req, res, pathname, '登录失效，已弹出登录窗口');
       return;
     }
 
@@ -675,6 +705,10 @@ export function createLocalProxy({
   }
 
   async function close() {
+    if (logRequests && suppressedAuthLogs > 0) {
+      log(`登录等待期间共抑制 ${suppressedAuthLogs} 条 401 日志（登录恢复后自动继续）`);
+      suppressedAuthLogs = 0;
+    }
     if (watchdog) clearInterval(watchdog);
     await new Promise((resolve) => {
       server.close(() => resolve());

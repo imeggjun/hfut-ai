@@ -4,11 +4,14 @@ import { spawn, spawnSync } from 'node:child_process';
 import { chromium } from 'playwright-core';
 import { defaultDataDir, findChrome, findLsof } from './paths.mjs';
 import { DEFAULT_TARGET, gatewayBase, toWebvpnUrl, normalizeInputUrl } from './wengine.mjs';
+import { sleep } from './util.mjs';
 
 export { defaultDataDir, findChrome };
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const LOGIN_HASH = '#hfut-webvpn-engine';
+
+function loginWindowClosedError() {
+  return Object.assign(new Error('登录窗口已关闭，已停止自动弹出。'), { code: 'login_window_closed' });
+}
 
 // 在页面内执行：fetch 使用页面所在源（webvpn.hfut.edu.cn）的 Cookie，并把响应流按块回传。
 async function pageFetchAndStream(payload) {
@@ -351,17 +354,7 @@ export class WebVpnSession {
       if (this.browser !== browser) return;
       const intentionalClose = this._closingBrowsers.has(browser);
       const wasLoginFlow = this.loginFlowActive;
-      this.browser = null;
-      this.context = null;
-      this.uiPage = null;
-      this.enginePage = null;
-      this._bindingContext = null;
-      this._bindingReady = null;
-      this._engineCreating = null;
-      this._cdpPort = null;
-      this.loginFlowActive = false;
-      this.gatewayKey = null;
-      this.gatewayIv = null;
+      this._resetBrowserState();
       if (!intentionalClose && wasLoginFlow) this.autoLoginPaused = true;
     });
     const contexts = browser.contexts();
@@ -370,12 +363,35 @@ export class WebVpnSession {
     this._recoverPages();
   }
 
+  _resetBrowserState() {
+    this.browser = null;
+    this.context = null;
+    this.uiPage = null;
+    this.enginePage = null;
+    this._bindingContext = null;
+    this._bindingReady = null;
+    this._engineCreating = null;
+    this._cdpPort = null;
+    this.loginFlowActive = false;
+    this.gatewayKey = null;
+    this.gatewayIv = null;
+  }
+
   _recoverPages() {
     if (!this.context) return;
     const pages = this.context.pages().filter((page) => !page.isClosed());
     const engine = pages.find((page) => this._isEnginePage(page)) || null;
     this.enginePage = engine;
-    this.uiPage = pages.find((page) => page !== engine) || null;
+    // 复用一个可用的交互页面，并收敛历史空白/重复标签，避免长期运行后 renderer 堆积。
+    const ui =
+      pages.find((page) => page !== engine && page.url() !== 'about:blank') ||
+      pages.find((page) => page !== engine) ||
+      null;
+    this.uiPage = ui;
+    for (const page of pages) {
+      if (page === engine || page === ui) continue;
+      try { Promise.resolve(page.close?.()).catch(() => {}); } catch {}
+    }
   }
 
   _isEnginePage(page) {
@@ -465,6 +481,7 @@ export class WebVpnSession {
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-background-mode',
+      // 保留学校 SSO 的 session cookie 在模式切换重启后仍可恢复；多余标签由 _recoverPages 收敛。
       '--restore-last-session',
       '--hide-crash-restore-bubble',
       '--disable-features=Translate,MediaRouter,OptimizationHints',
@@ -703,14 +720,19 @@ export class WebVpnSession {
     const needNavigate = blank || (!this.loginFlowActive && !onLoginPage);
     if (needNavigate) {
       this.loginFlowActive = true;
-      await ui
-        .goto(loginUrl, { waitUntil: 'domcontentloaded', timeout: 45000 })
-        .catch((error) => this.log(`打开登录页时出现提示：${String(error.message).split('\n')[0]}`));
+      await this._navigateUi(ui, loginUrl, '登录页');
     } else if (onLoginPage) {
       this.loginFlowActive = true;
+      await ui.bringToFront().catch(() => {});
     }
-    await ui.bringToFront().catch(() => {});
     return ui;
+  }
+
+  async _navigateUi(ui, url, label) {
+    await ui
+      .goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 })
+      .catch((error) => this.log(`打开${label}时出现提示：${String(error.message).split('\n')[0]}`));
+    await ui.bringToFront().catch(() => {});
   }
 
   async showPlatform() {
@@ -725,12 +747,8 @@ export class WebVpnSession {
     try {
       already = ui.url().startsWith(platformUrl.replace(/\/+$/, ''));
     } catch {}
-    if (!already) {
-      await ui
-        .goto(platformUrl, { waitUntil: 'domcontentloaded', timeout: 45000 })
-        .catch((error) => this.log(`打开平台页面时出现提示：${String(error.message).split('\n')[0]}`));
-    }
-    await ui.bringToFront().catch(() => {});
+    if (!already) await this._navigateUi(ui, platformUrl, '平台页面');
+    else await ui.bringToFront().catch(() => {});
     await this._prepareEngine();
   }
 
@@ -739,25 +757,12 @@ export class WebVpnSession {
     let lastNotice = Date.now();
 
     while (true) {
-      if (this.autoLoginPaused) {
-        const error = new Error('登录窗口已关闭，已停止自动弹出。');
-        error.code = 'login_window_closed';
-        throw error;
-      }
-      if (!this.browser?.isConnected()) {
-        const error = new Error('登录窗口已关闭，已停止自动弹出。');
-        error.code = 'login_window_closed';
-        throw error;
-      }
+      if (this.autoLoginPaused || !this.browser?.isConnected()) throw loginWindowClosedError();
       let state = null;
       try {
         state = await this.checkAuth({ markSuccess: !deferSuccess });
       } catch {
-        if (this.autoLoginPaused) {
-          const error = new Error('登录窗口已关闭，已停止自动弹出。');
-          error.code = 'login_window_closed';
-          throw error;
-        }
+        if (this.autoLoginPaused) throw loginWindowClosedError();
         // 浏览器异常断开：重新拉起并回到登录页。
         try {
           await this.openLoginWindow();
@@ -765,7 +770,9 @@ export class WebVpnSession {
       }
 
       if (state?.ok) {
-        if (!deferSuccess) this.loginFlowActive = false;
+        // 即使延后后台切换，也立即同步认证态，避免 loginHoldMs 请求撞上切换窗口误报 401。
+        if (deferSuccess) this.authState = state;
+        else this.loginFlowActive = false;
         return state;
       }
 
@@ -951,19 +958,7 @@ export class WebVpnSession {
     try {
       await browser.close();
     } catch {}
-    if (this.browser === browser) {
-      this.browser = null;
-      this.context = null;
-      this.uiPage = null;
-      this.enginePage = null;
-      this._bindingContext = null;
-      this._bindingReady = null;
-      this._engineCreating = null;
-      this._cdpPort = null;
-      this.gatewayKey = null;
-      this.gatewayIv = null;
-      this.loginFlowActive = false;
-    }
+    if (this.browser === browser) this._resetBrowserState();
     return true;
   }
 

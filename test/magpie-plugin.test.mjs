@@ -428,7 +428,22 @@ test('HFUT AI Magpie 插件：供应商声明、模型列表、API Key 注入与
       { asked: true }
     );
     assert.ok(forbiddenAgain.error.includes('403'));
-    assert.equal(mock.state.usageRequests, requestsBeforeForbidden + 2, '主接口 403 时不再并发请求其他接口');
+    assert.equal(mock.state.usageRequests, requestsBeforeForbidden + 1, '403 负缓存生效：不再并发请求其他接口，也不重复轮询主接口');
+    assert.match(forbiddenAgain.error, /无管理权限/);
+    const cachedUsage = await hooks.auth.usage(
+      async () => ({ type: 'api', key: TEST_API_KEY }),
+      provider,
+      { asked: true }
+    );
+    assert.ok(cachedUsage.error.includes('403'));
+    assert.equal(mock.state.usageRequests, requestsBeforeForbidden + 1, '缓存期内重复查询不应产生上游请求');
+    const otherKeyUsage = await hooks.auth.usage(
+      async () => ({ type: 'api', key: 'another-key-for-cache-isolation' }),
+      provider,
+      { asked: true }
+    );
+    assert.ok(otherKeyUsage.error.includes('403'));
+    assert.equal(mock.state.usageRequests, requestsBeforeForbidden + 2, '换 Key 应绕过旧账号的负缓存');
     mock.state.usageForbidden = false;
 
     const platformAction = await hooks.auth.action(null, provider, { id: 'open-platform' });

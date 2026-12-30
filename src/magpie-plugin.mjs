@@ -69,6 +69,9 @@ async function server(input, options) {
     { id: 'open-login', label: '切换登录窗口', labels: { zh: '切换登录窗口', en: 'Open Sign-In Window' } },
   ] } : {};
   const pending = new Map();
+  // 管理接口 403 通常是当前 API Key 权限不足，短时间内不会自愈；按账号负缓存避免每分钟刷屏。
+  const usageDenied = new Map();
+  const USAGE_DENIED_TTL_MS = 15 * 60 * 1000;
 
   async function request(path, { key, signal, method = 'GET' } = {}) {
     const timeout = AbortSignal.timeout(20000);
@@ -81,7 +84,9 @@ async function server(input, options) {
 
   async function json(response) {
     await checkAuth(response);
-    if (!response.ok) throw new Error('AI4S 平台返回 HTTP ' + response.status);
+    if (!response.ok) {
+      throw Object.assign(new Error('AI4S 平台返回 HTTP ' + response.status), { status: response.status });
+    }
     try { return await response.json(); }
     catch { throw new Error('平台未返回有效 JSON，请检查学校登录状态。'); }
   }
@@ -150,9 +155,13 @@ async function server(input, options) {
     });
     try {
       const key = readKey(await getAuth());
+      const account = accountIdForKey(key);
       const health = await (asked ? ensureDaemon() : getHealth());
       if (!health) return unavailable('本地代理尚未启动，请先使用模型。', 'kept');
       if (!health.loggedIn) return unavailable(SCHOOL_LOGIN, 'kept');
+      const denied = usageDenied.get(account);
+      if (denied && denied.until > Date.now()) return unavailable(denied.message);
+      usageDenied.delete(account);
       async function read(path) {
         let res = await request(path, { signal });
         if (res.status === 401) {
@@ -162,7 +171,18 @@ async function server(input, options) {
         }
         return json(res);
       }
-      const billing = await read('/v2/billing/me');
+      let billing;
+      try {
+        billing = await read('/v2/billing/me');
+      } catch (error) {
+        if (error.status === 403) {
+          const message =
+            'AI4S 平台返回 HTTP 403：当前 API Key 无管理权限，无法查询每日额度与用量（15 分钟内不重复查询；可在 AI4S 平台更换密钥后恢复）。';
+          usageDenied.set(account, { until: Date.now() + USAGE_DENIED_TTL_MS, message });
+          return unavailable(message);
+        }
+        throw error;
+      }
       const [overview, models] = await Promise.all([
         read('/v2/billing/me/usage-overview?days=30').catch(() => null),
         read('/v2/my-models?page=-1').catch(() => null),
