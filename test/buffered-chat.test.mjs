@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createLocalProxy } from '../src/proxy.mjs';
-import { retryDelay } from '../src/buffered-chat.mjs';
+import { budgetRetryForEmptyLength, retryDelay } from '../src/buffered-chat.mjs';
 import { modelIds, modelLimits } from '../src/models.mjs';
 import { checkCompletion } from '../src/chat-format.mjs';
 
@@ -237,4 +237,68 @@ test('网页恢复不会破坏结构化回答，内容改动或会话键缺失�
   assert.deepEqual(f.requests.at(-1).messages, edited);
   await f.send({ stream: false });
   assert.deepEqual(f.requests.at(-1).messages, messages);
+});
+
+const emptyLength = {
+  body: { choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'length' }] },
+};
+const truncatedCall = {
+  body: { choices: [{ message: { role: 'assistant', tool_calls: [call('a', '{"q":')] }, finish_reason: 'length' }] },
+};
+
+test('小预算空回答：提额边界与工具调用安全阀', () => {
+  const reply = emptyLength.body;
+  const raised = budgetRetryForEmptyLength({ max_tokens: 16 }, reply, 'length');
+  assert.equal(raised.max_tokens, 1024);
+  assert.equal(budgetRetryForEmptyLength({ max_completion_tokens: 32 }, reply, 'length').max_completion_tokens, 1024);
+  assert.deepEqual(
+    budgetRetryForEmptyLength({ max_tokens: 16, max_completion_tokens: 16 }, reply, 'length'),
+    { max_tokens: 1024, max_completion_tokens: 1024 }
+  );
+  assert.equal(budgetRetryForEmptyLength({ max_tokens: 512 }, reply, 'length').max_tokens, 1024);
+  for (const upstream of [
+    { max_tokens: 16 }, { max_completion_tokens: 16 }, { max_tokens: 16, max_completion_tokens: 16 },
+  ]) {
+    assert.equal(budgetRetryForEmptyLength(upstream, truncatedCall.body, 'length'), null, '截断工具调用绝不放宽');
+    assert.equal(budgetRetryForEmptyLength({ ...upstream, tools: [{ type: 'function' }] }, reply, 'length'), null);
+  }
+  assert.equal(budgetRetryForEmptyLength({ max_tokens: 16 }, reply, 'incomplete'), null);
+  assert.equal(budgetRetryForEmptyLength({ max_tokens: 16 }, success, 'length'), null);
+  assert.equal(budgetRetryForEmptyLength({ max_tokens: 16 }, {
+    choices: [{ message: { role: 'assistant', refusal: '抱歉' }, finish_reason: 'length' }],
+  }, 'length'), null);
+  assert.equal(budgetRetryForEmptyLength({ max_tokens: 4096 }, reply, 'length'), null, '预算已充足不再提额');
+  assert.equal(budgetRetryForEmptyLength({}, reply, 'length'), null, '未显式设置上限时不提额');
+  assert.equal(budgetRetryForEmptyLength({ max_tokens: 0 }, reply, 'length'), null);
+  assert.equal(budgetRetryForEmptyLength({ max_tokens: '16' }, reply, 'length'), null);
+});
+
+test('小预算空回答自动提额重试一次并正常交付', async t => {
+  const f = await setup(t, [emptyLength, success]);
+  const res = await f.send({ stream: false, max_tokens: 16 });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), success);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[0].max_tokens, 16);
+  assert.equal(f.requests[1].max_tokens, 1024);
+  assert.deepEqual(f.waits, [], '提额重试无需等待');
+  assert.match(f.logs.join('\n'), /length_budget_raised=1024/);
+});
+
+test('提额后仍为空回答或遇到工具调用截断时只重试一次或直接拒绝', async t => {
+  const f = await setup(t, [emptyLength]);
+  const res = await f.send({ stream: false, max_tokens: 16 });
+  assert.equal(res.status, 422);
+  assert.equal((await res.json()).error.code, 'length');
+  assert.equal(f.requests.length, 2, '最多提额重试一次');
+  assert.deepEqual(f.waits, []);
+
+  const blocked = await setup(t, [truncatedCall]);
+  const blockedRes = await blocked.send({ stream: false, max_tokens: 16 });
+  assert.equal(blockedRes.status, 422);
+  assert.equal(blocked.requests.length, 1, '工具调用截断不触发提额');
+
+  const noBudget = await setup(t, [emptyLength]);
+  assert.equal((await noBudget.send({ stream: false })).status, 422);
+  assert.equal(noBudget.requests.length, 1, '未设置输出上限不触发提额');
 });

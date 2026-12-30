@@ -4,6 +4,31 @@ import { createWebRecovery } from './web-results.mjs';
 
 const temporary = new Set([408, 429, 500, 502, 503, 504]);
 const notice = '【资料缺失】部分网页结果不可用，本次回答未使用这些原文。\n\n';
+const SMALL_BUDGET_MAX = 512;
+const RAISED_BUDGET = 1024;
+
+// 仅针对「请求显式给了很小的输出上限，模型把预算耗在推理上导致空正文 + finish_reason=length」，
+// 自动提额重试一次。带工具定义或响应含任何工具调用的截断一律不放宽，继续由 422 拒绝。
+export function budgetRetryForEmptyLength(upstream, reply, issue) {
+  if (issue !== 'length') return null;
+  const choices = reply?.choices;
+  if (!Array.isArray(choices) || !choices.length) return null;
+  if (upstream.tools?.length || upstream.functions?.length) return null;
+  if (choices.some(c => c?.message?.tool_calls?.length || c?.message?.function_call)) return null;
+  if (choices.some(c => {
+    const m = c?.message;
+    return (typeof m?.content === 'string' && m.content.trim()) ||
+      (typeof m?.refusal === 'string' && m.refusal.trim());
+  })) return null;
+  const keys = ['max_tokens', 'max_completion_tokens']
+    .filter(key => Number.isInteger(upstream[key]) && upstream[key] > 0 && upstream[key] <= SMALL_BUDGET_MAX);
+  if (!keys.length) return null;
+  const next = { ...upstream };
+  for (const key of ['max_tokens', 'max_completion_tokens']) {
+    if (Number.isInteger(next[key]) && next[key] > 0) next[key] = Math.max(RAISED_BUDGET, next[key]);
+  }
+  return next;
+}
 
 export function retryDelay(value, attempt) {
   const fallback = [3000, 8000][attempt - 1];
@@ -77,11 +102,12 @@ export function createBufferedChat({
     let completed = false;
     let recovering = false;
     let loginRetried = false;
+    let budgetRaised = false;
     let currentUrl = options.url;
     let attempt = 0;
     try {
       const web = prepare?.(request, options.headers.authorization, sessionId);
-      const upstream = { ...request, stream: false, messages: web?.messages ?? request.messages };
+      let upstream = { ...request, stream: false, messages: web?.messages ?? request.messages };
       delete upstream.stream_options;
       delete upstream.prompt_cache_key;
       for (attempt = 1; attempt <= 3; attempt++) {
@@ -113,6 +139,17 @@ export function createBufferedChat({
         const inspection = status === 400 && [error?.type, error?.code].includes('data_inspection_failed');
         const permanent = /quota|insufficient|balance|额度|余额|欠费|context_length|maximum context|data_inspection_failed|content_filter|invalid_api_key|permission/i.test(detail);
         const issue = result.issue || (status < 400 && !error && checkCompletion(reply, request.n ?? 1));
+        if (!budgetRaised && attempt < 3) {
+          const raised = budgetRetryForEmptyLength(upstream, reply, issue);
+          if (raised) {
+            budgetRaised = true;
+            upstream = raised;
+            recovery.retries++;
+            log(status || 200, 'attempt=' + attempt + ' length_budget_raised=' +
+              (upstream.max_completion_tokens ?? upstream.max_tokens));
+            continue;
+          }
+        }
         if (issue === 'length') return fail(422, 'length', '输出已达长度限制，未交付不完整的工具调用或空回答。');
         if (issue === 'filtered') return fail(422, 'content_filter', '平台未返回可用输出，已停止请求。');
         if (!issue && status === 200 && !error) {
