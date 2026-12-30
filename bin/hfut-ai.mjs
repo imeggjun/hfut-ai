@@ -644,7 +644,8 @@ async function cmdUsage(args) {
 async function cmdLogin(args) {
   const config = loadConfig();
   let platform = false;
-  let timeoutMs = config.loginHoldMs > 0 ? config.loginHoldMs : 15 * 60 * 1000;
+  // 登录等待超时独立于 loginHoldMs：后者只控制请求挂起时长，不应缩短手动登录窗口。
+  let timeoutMs = 15 * 60 * 1000;
   let port = null;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];

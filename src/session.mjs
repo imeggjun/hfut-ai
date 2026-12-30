@@ -149,6 +149,7 @@ export class WebVpnSession {
     this._engineCreating = null;
     this._launching = null;
     this._modeSwitch = null;
+    this._pruneTimer = null;
     this._cdpPort = null;
     this._pageRequests = new Map();
     this._pageRequestSeq = 0;
@@ -361,9 +362,23 @@ export class WebVpnSession {
     if (!contexts.length) throw new Error('Chrome 已启动，但没有可用的浏览器上下文');
     this.context = contexts[0];
     this._recoverPages();
+    this._schedulePagePrune();
+  }
+
+  // Chrome 的 --restore-last-session 可能在 CDP 连接之后才陆续恢复旧标签，延迟补一次收敛。
+  _schedulePagePrune() {
+    if (this._pruneTimer) clearTimeout(this._pruneTimer);
+    const context = this.context;
+    this._pruneTimer = setTimeout(() => {
+      this._pruneTimer = null;
+      if (this.context === context) this._recoverPages();
+    }, 2000);
+    this._pruneTimer.unref?.();
   }
 
   _resetBrowserState() {
+    if (this._pruneTimer) clearTimeout(this._pruneTimer);
+    this._pruneTimer = null;
     this.browser = null;
     this.context = null;
     this.uiPage = null;
@@ -377,16 +392,27 @@ export class WebVpnSession {
     this.gatewayIv = null;
   }
 
+  _uiPageScore(page) {
+    try {
+      const url = new URL(page.url());
+      if (url.hash === LOGIN_HASH) return -1;
+      if (url.origin !== this.gatewayOrigin) return 1;
+      if (url.pathname.startsWith('/login')) return 3;
+      return 2;
+    } catch {
+      return 0;
+    }
+  }
+
   _recoverPages() {
     if (!this.context) return;
     const pages = this.context.pages().filter((page) => !page.isClosed());
     const engine = pages.find((page) => this._isEnginePage(page)) || null;
     this.enginePage = engine;
-    // 复用一个可用的交互页面，并收敛历史空白/重复标签，避免长期运行后 renderer 堆积。
-    const ui =
-      pages.find((page) => page !== engine && page.url() !== 'about:blank') ||
-      pages.find((page) => page !== engine) ||
-      null;
+    // 优先保留正在认证的登录页或网关页，再收敛历史空白/重复标签，避免长期运行后 renderer 堆积。
+    const ui = pages
+      .filter((page) => page !== engine)
+      .sort((a, b) => this._uiPageScore(b) - this._uiPageScore(a))[0] || null;
     this.uiPage = ui;
     for (const page of pages) {
       if (page === engine || page === ui) continue;
@@ -397,7 +423,8 @@ export class WebVpnSession {
   _isEnginePage(page) {
     try {
       const url = new URL(page.url());
-      return url.origin === this.gatewayOrigin && url.pathname === '/user/info' && url.hash === LOGIN_HASH;
+      // 会话过期时 /user/info 会被 302 到 /login，但 hash 会保留；只按 hash 识别引擎页，避免误关登录标签。
+      return url.origin === this.gatewayOrigin && url.hash === LOGIN_HASH;
     } catch {
       return false;
     }
@@ -943,11 +970,9 @@ export class WebVpnSession {
   async _closeBrowserRaw() {
     const browser = this.browser;
     if (!browser || !browser.isConnected()) {
-      this.browser = null;
-      this.context = null;
-      this.uiPage = null;
-      this.enginePage = null;
-      this._cdpPort = null;
+      this._resetBrowserState();
+      this.loginTask = null;
+      this.authState = { ok: false, username: null, checkedAt: 0 };
       return false;
     }
     this._closingBrowsers.add(browser);

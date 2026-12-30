@@ -27,7 +27,8 @@ const DROP_REQUEST_HEADERS = new Set([
   'x-hfut-session-id',
 ]);
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+// 代理只监听 127.0.0.1，CORS 也只放行同源的 IPv4 本机来源，不放行 IPv6 环回上的其他本地服务。
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
 
 function corsOrigin(value, port) {
   if (!value) return null;
@@ -139,14 +140,17 @@ export function createLocalProxy({
   loginHoldMs = 0,
   watchdogMs = 0,
   loginCooldownMs = 60 * 1000,
+  loginTriggerGapMs = 2000,
   authLogIntervalMs = 30 * 1000,
   pauseProbeMs = Math.max(watchdogMs * 10, 5 * 60 * 1000),
 } = {}) {
   const startedAt = Date.now();
   let loginCooldownUntil = 0;
+  let lastLoginTriggerAt = 0;
   let lastAuthLogAt = 0;
   let suppressedAuthLogs = 0;
   let lastPauseProbeAt = 0;
+  let loginWatcher = null;
   const chat = createBufferedChat(chatOptions);
   const reservedPaths = new Set([
     '/__hfut/status',
@@ -211,11 +215,15 @@ export function createLocalProxy({
     watchdog = setInterval(() => {
       if (session.loginFlowActive || session.switching) return;
       if (session.autoLoginPaused) {
-        // 用户可能已在保留的浏览器窗口中补登录：低频探测并自动解除暂停，绝不主动弹窗或重启浏览器。
-        if (!session.browser?.isConnected?.() || typeof session.checkAuth !== 'function' ||
+        // 用户关闭登录窗口后绝不主动弹窗；但如果浏览器已断连或用户已在窗口中补登录，
+        // 低频静默重建后台无窗口浏览器并探测 Cookie，有效则自动解除暂停，避免永久 401 僵死。
+        if (typeof session.checkAuth !== 'function' ||
             Date.now() - lastPauseProbeAt < pauseProbeMs) return;
         lastPauseProbeAt = Date.now();
         Promise.resolve()
+          .then(() => (!session.browser?.isConnected?.() && typeof session.ensureBrowser === 'function'
+            ? session.ensureBrowser({ visible: false })
+            : null))
           .then(() => session.checkAuth())
           .then((state) => {
             if (state?.ok) session.noteAuthSuccess?.();
@@ -236,19 +244,31 @@ export function createLocalProxy({
   }
 
   function triggerLogin({ keepVisible = false, showPlatform = false, manual = false } = {}) {
-    if (!manual && (session.autoLoginPaused || Date.now() < loginCooldownUntil)) return null;
-    const task = session.startLoginWatcher({
-      quiet: false,
-      timeoutMs: 10 * 60 * 1000,
-      keepVisible,
-      navigateToTarget: showPlatform,
-      manual,
-    });
-    if (!task) return null;
-    return Promise.resolve(task).catch((error) => {
-      log(`登录流程中断：${error.message}`);
-      if (!manual) loginCooldownUntil = Date.now() + loginCooldownMs;
-    });
+    if (
+      !manual &&
+      (session.autoLoginPaused || Date.now() < loginCooldownUntil ||
+        Date.now() - lastLoginTriggerAt < loginTriggerGapMs)
+    ) return null;
+    // 合并同时在途的登录流程，避免并发请求各自拉起一次 watcher；手动切换仍可独立调用以置前窗口。
+    if (!manual && loginWatcher) return loginWatcher;
+    lastLoginTriggerAt = Date.now();
+    const settled = Promise.resolve()
+      .then(() => session.startLoginWatcher({
+        quiet: false,
+        timeoutMs: 10 * 60 * 1000,
+        keepVisible,
+        navigateToTarget: showPlatform,
+        manual,
+      }))
+      .catch((error) => {
+        log(`登录流程中断：${error.message}`);
+        if (!manual) loginCooldownUntil = Date.now() + loginCooldownMs;
+      })
+      .finally(() => {
+        if (loginWatcher === settled) loginWatcher = null;
+      });
+    loginWatcher = settled;
+    return settled;
   }
 
   function authRequiredMessage() {
